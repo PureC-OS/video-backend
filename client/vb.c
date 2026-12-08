@@ -880,9 +880,11 @@ int vb_next_event_ex(struct vb_event_ex *event, int timeout_ms)
 int vb_next_event(struct vb_event *event, int timeout_ms)
 {
     struct vb_event_ex ex;
+    memset(&ex, 0, sizeof(ex));
     int r = vb_next_event_ex(&ex, timeout_ms);
     vb_event_release(&ex);
-    memcpy(event, &ex, sizeof(*event));
+    if (r != 0)
+        memcpy(event, &ex, sizeof(*event));
     return r;
 }
 
