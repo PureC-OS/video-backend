@@ -1018,31 +1018,65 @@ static void attach_buffer(struct client *c, struct window *w, const struct vb_ms
     send_msg(c, &r);
 }
 
-static int apply_mode(int width, int height)
+static void send_screen(void)
 {
-    if (width == screen_w && height == screen_h)
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = VB_SCREEN;
+    m.a = screen_w;
+    m.b = screen_h;
+    m.c = screen_scale;
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0 && clients[i].hello)
+            send_msg(&clients[i], &m);
+}
+
+static void dnd_cancel(bool notify);
+
+static int apply_mode(int width, int height, int scale)
+{
+    if (scale <= 0)
+        scale = screen_scale;
+    bool same = width == screen_w && height == screen_h;
+    if (same && scale == screen_scale)
         return 0;
-    int32_t rc = pc_display_set_mode((uint32_t)width, (uint32_t)height, 32);
-    if (rc < 0)
-        return rc;
-    struct fb_map_info next;
-    rc = pc_fb_map(&next);
-    if (rc < 0 || next.bpp != 32 || !next.width || !next.height)
-        return rc < 0 ? rc : -1;
-    uint32_t *next_back = malloc((size_t)next.width * (size_t)next.height * 4);
-    if (!next_back)
-        return -1;
-    free(back);
-    back = next_back;
-    fb = next;
-    screen_w = (int)fb.width;
-    screen_h = (int)fb.height;
+    if (!same) {
+        int old_w = screen_w, old_h = screen_h;
+        int32_t rc = pc_display_set_mode((uint32_t)width, (uint32_t)height, 32);
+        if (rc < 0)
+            return rc;
+        struct fb_map_info next;
+        rc = pc_fb_map(&next);
+        uint32_t *next_back = NULL, *next_line = NULL;
+        if (rc >= 0 && next.bpp == 32 && next.width && next.height) {
+            next_back = malloc((size_t)next.width * (size_t)next.height * 4);
+            next_line = malloc((size_t)next.width * 4);
+        }
+        if (!next_back || !next_line) {
+            free(next_back);
+            free(next_line);
+            if (pc_display_set_mode((uint32_t)old_w, (uint32_t)old_h, 32) >= 0)
+                pc_fb_map(&fb);
+            return rc < 0 ? rc : -1;
+        }
+        free(back);
+        free(line_buf);
+        back = next_back;
+        line_buf = next_line;
+        fb = next;
+        screen_w = (int)fb.width;
+        screen_h = (int)fb.height;
+    }
+    screen_scale = scale;
     mouse_x = clampi(mouse_x, 0, screen_w - 1);
     mouse_y = clampi(mouse_y, 0, screen_h - 1);
     cursor_shown = false;
     dirty.x0 = dirty.x1 = 0;
     resize_w = NULL;
     drag = NULL;
+    grab = NULL;
+    dnd_cancel(true);
+    send_screen();
     workarea = (struct rect){0, 0, 0, 0};
     update_workarea();
     for (int i = 0; i < stack_n; i++) {
@@ -1061,16 +1095,8 @@ static int apply_mode(int width, int height)
             }
         }
     }
-    struct vb_msg m;
-    memset(&m, 0, sizeof(m));
-    m.type = VB_SCREEN;
-    m.a = screen_w;
-    m.b = screen_h;
-    for (int i = 0; i < MAX_CLIENTS; i++)
-        if (clients[i].fd >= 0 && clients[i].hello)
-            send_msg(&clients[i], &m);
     add_dirty(0, 0, screen_w, screen_h);
-    syslog(LOG_INFO, "display mode %dx%d", screen_w, screen_h);
+    syslog(LOG_INFO, "display mode %dx%d scale %d", screen_w, screen_h, screen_scale);
     return 0;
 }
 
@@ -1080,7 +1106,7 @@ static void save_mode(void)
     FILE *f = fopen(DISPLAY_CONFIG, "w");
     if (!f)
         return;
-    fprintf(f, "width=%d\nheight=%d\nbpp=32\nscale=100\n", screen_w, screen_h);
+    fprintf(f, "width=%d\nheight=%d\nbpp=32\nscale=%d\n", screen_w, screen_h, screen_scale);
     fclose(f);
 }
 
@@ -1090,16 +1116,294 @@ static void load_mode(void)
     if (!f)
         return;
     char line[64];
-    int width = 0, height = 0;
+    int width = 0, height = 0, scale = 0;
     while (fgets(line, sizeof(line), f)) {
         if (!strncmp(line, "width=", 6))
             width = atoi(line + 6);
         else if (!strncmp(line, "height=", 7))
             height = atoi(line + 7);
+        else if (!strncmp(line, "scale=", 6))
+            scale = atoi(line + 6);
     }
     fclose(f);
-    if (width >= 640 && height >= 400 && apply_mode(width, height) < 0)
+    if (width >= 640 && height >= 400 && apply_mode(width, height, scale) < 0)
         syslog(LOG_WARNING, "cannot restore the display mode %dx%d", width, height);
+}
+
+static void blob_free(struct blob *b)
+{
+    free(b->mime);
+    free(b->data);
+    memset(b, 0, sizeof(*b));
+}
+
+static int blob_load(const char *name, int mime_len, struct blob *out)
+{
+    memset(out, 0, sizeof(*out));
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < 0 || mime_len < 0 || (size_t)mime_len > (size_t)st.st_size) {
+        close(fd);
+        return -1;
+    }
+    size_t total = (size_t)st.st_size;
+    const unsigned char *map = NULL;
+    if (total) {
+        void *m = mmap(NULL, total, PROT_READ, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED || !m) {
+            close(fd);
+            return -1;
+        }
+        map = m;
+    }
+    close(fd);
+    size_t data_len = total - (size_t)mime_len;
+    out->mime = malloc((size_t)mime_len + 1);
+    out->data = malloc(data_len ? data_len : 1);
+    if (!out->mime || !out->data) {
+        if (map)
+            munmap((void *)map, total);
+        blob_free(out);
+        return -1;
+    }
+    memcpy(out->mime, map, (size_t)mime_len);
+    out->mime[mime_len] = 0;
+    if (data_len)
+        memcpy(out->data, map + mime_len, data_len);
+    out->size = data_len;
+    if (map)
+        munmap((void *)map, total);
+    return 0;
+}
+
+static int blob_publish(const struct blob *b, char *name, size_t name_size)
+{
+    size_t mime_len = strlen(b->mime), total = mime_len + b->size;
+    if (!total)
+        return -1;
+    snprintf(name, name_size, "/vbs-%d-%u", (int)getpid(), blob_counter++);
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0666);
+    if (fd < 0)
+        return -1;
+    if (ftruncate(fd, (off_t)total) < 0) {
+        close(fd);
+        shm_unlink(name);
+        return -1;
+    }
+    void *map = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED || !map) {
+        shm_unlink(name);
+        return -1;
+    }
+    memcpy(map, b->mime, mime_len);
+    if (b->size)
+        memcpy((unsigned char *)map + mime_len, b->data, b->size);
+    munmap(map, total);
+    return 0;
+}
+
+static void send_blob_ack(struct client *c, const char *name, int result)
+{
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = VB_BLOB_ACK;
+    m.a = result;
+    snprintf(m.text, sizeof(m.text), "%s", name);
+    send_msg(c, &m);
+}
+
+static void copy_name(char *dst, const struct vb_msg *m)
+{
+    memcpy(dst, m->text, VB_TEXT_MAX);
+    dst[VB_TEXT_MAX - 1] = 0;
+}
+
+static void clipboard_set(struct client *c, const struct vb_msg *m)
+{
+    char name[VB_TEXT_MAX];
+    copy_name(name, m);
+    struct blob next;
+    bool clear = name[0] == 0;
+    if (clear)
+        memset(&next, 0, sizeof(next));
+    else if (blob_load(name, m->a, &next) < 0) {
+        send_blob_ack(c, name, -1);
+        return;
+    }
+    blob_free(&clip);
+    clip = next;
+    clip_set = !clear;
+    send_blob_ack(c, name, 0);
+    struct vb_msg e;
+    memset(&e, 0, sizeof(e));
+    e.type = VB_CLIPBOARD_CHANGED;
+    e.a = clip_set;
+    e.c = clip_set ? (int)strlen(clip.mime) : 0;
+    if (clip_set)
+        snprintf(e.text, sizeof(e.text), "%s", clip.mime);
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0 && clients[i].hello && clients[i].version >= 4) {
+            e.b = &clients[i] == c;
+            send_msg(&clients[i], &e);
+        }
+}
+
+static void clipboard_request(struct client *c, const struct vb_msg *m)
+{
+    char want[VB_TEXT_MAX];
+    copy_name(want, m);
+    struct vb_msg r;
+    memset(&r, 0, sizeof(r));
+    r.type = VB_CLIPBOARD_DATA;
+    r.b = m->a;
+    if (clip_set && (!want[0] || !strcmp(want, clip.mime)) && blob_publish(&clip, r.text, sizeof(r.text)) == 0) {
+        r.c = 1;
+        r.a = (int)strlen(clip.mime);
+    } else {
+        r.text[0] = 0;
+    }
+    send_msg(c, &r);
+}
+
+static void send_dnd(struct window *w, uint32_t type, int a, int b, int c, const char *text)
+{
+    if (!w)
+        return;
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = type;
+    m.window = w->id;
+    m.a = a;
+    m.b = b;
+    m.c = c;
+    if (text)
+        snprintf(m.text, sizeof(m.text), "%s", text);
+    send_msg(w->owner, &m);
+}
+
+static void dnd_finish(bool dropped, bool cancelled, uint32_t changed)
+{
+    struct client *source = dnd.source;
+    uint32_t source_id = dnd.source_id;
+    dnd.active = false;
+    dnd.target = NULL;
+    dnd.accepted = false;
+    blob_free(&dnd.blob);
+    dnd.source = NULL;
+    hovered = NULL;
+    struct window *under = window_at(mouse_x, mouse_y);
+    if (under && !cancelled) {
+        hovered = under;
+        send_event(under, VB_ENTER, mouse_x - under->x, mouse_y - under->y, 0, 0, 0);
+    }
+    struct window *sw = source ? find_window(source, source_id) : NULL;
+    if (sw) {
+        if (changed)
+            pointer_to_window(sw, changed);
+        struct vb_msg m;
+        memset(&m, 0, sizeof(m));
+        m.type = VB_DND_FINISHED;
+        m.window = source_id;
+        m.a = dropped;
+        m.b = cancelled;
+        send_msg(source, &m);
+    }
+}
+
+static void dnd_cancel(bool notify)
+{
+    if (!dnd.active)
+        return;
+    if (dnd.target)
+        send_dnd(dnd.target, VB_DND_LEAVE, 0, 0, 0, NULL);
+    if (notify)
+        dnd_finish(false, true, 0);
+    else {
+        dnd.active = false;
+        dnd.target = NULL;
+        blob_free(&dnd.blob);
+        dnd.source = NULL;
+    }
+}
+
+static void dnd_window_gone(const struct window *w)
+{
+    if (!dnd.active)
+        return;
+    if (dnd.target == w) {
+        dnd.target = NULL;
+        dnd.accepted = false;
+    }
+    if (dnd.source == w->owner && dnd.source_id == w->id) {
+        dnd.source = NULL;
+        dnd_cancel(false);
+    }
+}
+
+static void dnd_update(void)
+{
+    struct window *under = window_at(mouse_x, mouse_y);
+    if (under && (!under->owner || under->owner->version < 4))
+        under = NULL;
+    if (under != dnd.target) {
+        if (dnd.target)
+            send_dnd(dnd.target, VB_DND_LEAVE, 0, 0, 0, NULL);
+        dnd.target = under;
+        dnd.accepted = false;
+        if (under)
+            send_dnd(under, VB_DND_ENTER, mouse_x - under->x, mouse_y - under->y, (int)strlen(dnd.blob.mime),
+                     dnd.blob.mime);
+    } else if (under) {
+        send_dnd(under, VB_DND_MOTION, mouse_x - under->x, mouse_y - under->y, 0, NULL);
+    }
+}
+
+static void dnd_release(uint32_t changed)
+{
+    struct window *t = dnd.target;
+    bool dropped = false;
+    if (t && dnd.accepted) {
+        char name[VB_TEXT_MAX];
+        if (blob_publish(&dnd.blob, name, sizeof(name)) == 0) {
+            send_dnd(t, VB_DND_DROP, mouse_x - t->x, mouse_y - t->y, (int)strlen(dnd.blob.mime), name);
+            dropped = true;
+        } else {
+            send_dnd(t, VB_DND_LEAVE, 0, 0, 0, NULL);
+        }
+    } else if (t) {
+        send_dnd(t, VB_DND_LEAVE, 0, 0, 0, NULL);
+    }
+    dnd_finish(dropped, false, changed);
+}
+
+static void dnd_start(struct client *c, const struct vb_msg *m)
+{
+    char name[VB_TEXT_MAX];
+    copy_name(name, m);
+    struct window *w = find_window(c, m->window);
+    if (!w || dnd.active || drag || resize_w || !mouse_buttons || !name[0]) {
+        send_blob_ack(c, name, -1);
+        return;
+    }
+    struct blob b;
+    if (blob_load(name, m->a, &b) < 0) {
+        send_blob_ack(c, name, -1);
+        return;
+    }
+    memset(&dnd, 0, sizeof(dnd));
+    dnd.active = true;
+    dnd.source = c;
+    dnd.source_id = w->id;
+    dnd.blob = b;
+    if (hovered)
+        send_event(hovered, VB_LEAVE, 0, 0, 0, 0, 0);
+    hovered = NULL;
+    grab = NULL;
+    send_blob_ack(c, name, 0);
+    dnd_update();
 }
 
 static void start_drag(struct window *w)
