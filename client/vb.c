@@ -612,7 +612,7 @@ void vb_dnd_reply(struct vb_window *target, bool accept)
         simple(VB_DND_REPLY, target, accept ? 1 : 0, 0, 0, 0, NULL);
 }
 
-void vb_event_release(struct vb_event *event)
+void vb_event_release(struct vb_event_ex *event)
 {
     if (!event)
         return;
@@ -708,7 +708,7 @@ static struct vb_window *by_id(uint32_t id)
     return NULL;
 }
 
-static bool convert(const struct vb_msg *m, struct vb_event *e)
+static bool convert(const struct vb_msg *m, struct vb_event_ex *e)
 {
     memset(e, 0, sizeof(*e));
     e->window = by_id(m->window);
@@ -847,7 +847,7 @@ static bool convert(const struct vb_msg *m, struct vb_event *e)
     return e->window != NULL;
 }
 
-int vb_next_event(struct vb_event *event, int timeout_ms)
+int vb_next_event_ex(struct vb_event_ex *event, int timeout_ms)
 {
     if (sock < 0) {
         memset(event, 0, sizeof(*event));
@@ -875,6 +875,15 @@ int vb_next_event(struct vb_event *event, int timeout_ms)
             return 1;
         timeout_ms = 0;
     }
+}
+
+int vb_next_event(struct vb_event *event, int timeout_ms)
+{
+    struct vb_event_ex ex;
+    int r = vb_next_event_ex(&ex, timeout_ms);
+    vb_event_release(&ex);
+    memcpy(event, &ex, sizeof(*event));
+    return r;
 }
 
 char vb_key_char(const struct vb_event *e)

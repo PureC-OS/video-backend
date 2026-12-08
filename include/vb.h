@@ -31,23 +31,30 @@ enum vb_event_type {
 
 #define VB_MIME_TEXT "text/plain;charset=utf-8"
 
-struct vb_event {
-    int type;
-    struct vb_window *window;
-    int x, y;
-    uint32_t buttons;
-    uint32_t changed;
-    int wheel;
-    int key;
-    bool pressed;
-    bool repeat;
-    uint8_t mods;
-    bool focused;
-    uint32_t task_id;
-    uint32_t task_flags;
-    char title[VB_TEXT_MAX];
-    int width, height;
+#define VB_EVENT_FIELDS \
+    int type; \
+    struct vb_window *window; \
+    int x, y; \
+    uint32_t buttons; \
+    uint32_t changed; \
+    int wheel; \
+    int key; \
+    bool pressed; \
+    bool repeat; \
+    uint8_t mods; \
+    bool focused; \
+    uint32_t task_id; \
+    uint32_t task_flags; \
+    char title[VB_TEXT_MAX]; \
+    int width, height; \
     int state;
+
+struct vb_event {
+    VB_EVENT_FIELDS
+};
+
+struct vb_event_ex {
+    VB_EVENT_FIELDS
     int scale;
     bool accepted;
     bool cancelled;
@@ -94,7 +101,7 @@ char *vb_clipboard_request_text(void);
 
 int vb_dnd_start(struct vb_window *source, const char *mime, const void *data, size_t size);
 void vb_dnd_reply(struct vb_window *target, bool accept);
-void vb_event_release(struct vb_event *event);
+void vb_event_release(struct vb_event_ex *event);
 int vb_window_resize(struct vb_window *window, int width, int height);
 void vb_window_set_state(struct vb_window *window, int state);
 void vb_window_start_resize(struct vb_window *window, uint32_t edges);
@@ -103,4 +110,5 @@ void *vb_window_user(struct vb_window *window);
 void vb_window_set_user(struct vb_window *window, void *user);
 
 int vb_next_event(struct vb_event *event, int timeout_ms);
+int vb_next_event_ex(struct vb_event_ex *event, int timeout_ms);
 char vb_key_char(const struct vb_event *event);
