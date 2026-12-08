@@ -1031,6 +1031,7 @@ static void send_screen(void)
             send_msg(&clients[i], &m);
 }
 
+static void pointer_to(struct window *w, uint32_t changed, int wheel);
 static void dnd_cancel(bool notify);
 
 static int apply_mode(int width, int height, int scale)
@@ -1295,14 +1296,14 @@ static void dnd_finish(bool dropped, bool cancelled, uint32_t changed)
     dnd.source = NULL;
     hovered = NULL;
     struct window *under = window_at(mouse_x, mouse_y);
-    if (under && !cancelled) {
+    if (under) {
         hovered = under;
         send_event(under, VB_ENTER, mouse_x - under->x, mouse_y - under->y, 0, 0, 0);
     }
     struct window *sw = source ? find_window(source, source_id) : NULL;
     if (sw) {
         if (changed)
-            pointer_to_window(sw, changed);
+            pointer_to(sw, changed, 0);
         struct vb_msg m;
         memset(&m, 0, sizeof(m));
         m.type = VB_DND_FINISHED;
@@ -1429,6 +1430,7 @@ static void handle_request(struct client *c, const struct vb_msg *m)
         r.a = screen_w;
         r.b = screen_h;
         r.c = VB_PROTO_VERSION;
+        r.d = screen_scale;
         c->hello = m->a >= VB_PROTO_MIN_VERSION && m->a <= VB_PROTO_VERSION;
         c->version = c->hello ? m->a : 0;
         if (!c->hello)
@@ -1476,10 +1478,38 @@ static void handle_request(struct client *c, const struct vb_msg *m)
             start_resize(w, (uint32_t)m->a & 15u);
         break;
     case VB_SET_MODE:
-        if (apply_mode(m->a, m->b) < 0)
+        if (apply_mode(m->a, m->b, m->c) < 0)
             send_error(c, VB_ERR_SIZE, "mode");
         else
             save_mode();
+        break;
+    case VB_MOVE_TO:
+        if (c->version >= 4 && (w = find_window(c, m->window)) && w->state == VB_STATE_NORMAL) {
+            damage_window_frame(w);
+            w->x = m->a;
+            w->y = m->b;
+            damage_window_frame(w);
+        }
+        break;
+    case VB_CLIPBOARD_SET:
+        if (c->version >= 4)
+            clipboard_set(c, m);
+        else
+            send_blob_ack(c, "", -1);
+        break;
+    case VB_CLIPBOARD_REQUEST:
+        if (c->version >= 4)
+            clipboard_request(c, m);
+        break;
+    case VB_DND_START:
+        if (c->version >= 4)
+            dnd_start(c, m);
+        else
+            send_blob_ack(c, "", -1);
+        break;
+    case VB_DND_REPLY:
+        if (c->version >= 4 && dnd.active && (w = find_window(c, m->window)) && w == dnd.target)
+            dnd.accepted = m->a != 0;
         break;
     case VB_CURSOR:
         if ((w = find_window(c, m->window)))
@@ -1535,10 +1565,16 @@ static void drop_client(struct client *c)
     for (int i = stack_n - 1; i >= 0; i--)
         if (stack[i]->owner == c)
             destroy_window(stack[i]);
+    if (dnd.active && dnd.source == c)
+        dnd_cancel(false);
     close(c->fd);
     c->fd = -1;
     c->have = 0;
     c->hello = false;
+    c->dead = false;
+    free(c->out);
+    c->out = NULL;
+    c->out_len = c->out_cap = 0;
 }
 
 static void read_client(struct client *c)
@@ -1589,6 +1625,13 @@ static void handle_mouse(const struct input_record *r)
     mouse_x = nx;
     mouse_y = ny;
     mouse_buttons = r->buttons;
+    if (dnd.active) {
+        if (!mouse_buttons)
+            dnd_release(changed);
+        else
+            dnd_update();
+        return;
+    }
     if (resize_w) {
         struct window *w = resize_w;
         int dx = mouse_x - resize_mx, dy = mouse_y - resize_my;
@@ -1683,6 +1726,14 @@ static void handle_key(const struct input_record *r)
         quit = 1;
         return;
     }
+    if (dnd.active) {
+        if (r->pressed && r->scancode == HID_ESCAPE) {
+            if (dnd.target)
+                send_dnd(dnd.target, VB_DND_LEAVE, 0, 0, 0, NULL);
+            dnd_finish(false, true, 0);
+        }
+        return;
+    }
     if (r->pressed && alt && !ctrl && r->scancode == HID_F4) {
         if (focused && focused->role == VB_ROLE_NORMAL)
             send_event(focused, VB_CLOSE, 0, 0, 0, 0, 0);
@@ -1767,7 +1818,8 @@ int main(int argc, char **argv)
     screen_w = (int)fb.width;
     screen_h = (int)fb.height;
     back = malloc((size_t)screen_w * (size_t)screen_h * 4);
-    if (!back) {
+    line_buf = malloc((size_t)screen_w * 4);
+    if (!back || !line_buf) {
         pc_display_release();
         return fail("out of memory for the back buffer", 0);
     }
@@ -1801,7 +1853,8 @@ int main(int argc, char **argv)
         owners[n++] = -2;
         for (int i = 0; i < MAX_CLIENTS; i++)
             if (clients[i].fd >= 0) {
-                fds[n] = (struct pollfd){.fd = clients[i].fd, .events = POLLIN};
+                fds[n] = (struct pollfd){.fd = clients[i].fd,
+                                         .events = (short)(POLLIN | (clients[i].out_len ? POLLOUT : 0))};
                 owners[n++] = i;
             }
         int ready = poll(fds, (nfds_t)n, 50);
@@ -1814,8 +1867,20 @@ int main(int argc, char **argv)
                 accept_client(listen_fd);
             else if (owners[i] == -2)
                 read_input(input);
-            else if (clients[owners[i]].fd >= 0)
-                read_client(&clients[owners[i]]);
+            else if (clients[owners[i]].fd >= 0) {
+                if (fds[i].revents & POLLOUT)
+                    flush_out(&clients[owners[i]]);
+                if (fds[i].revents & ~POLLOUT)
+                    read_client(&clients[owners[i]]);
+            }
+        }
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].fd < 0)
+                continue;
+            if (clients[i].out_len)
+                flush_out(&clients[i]);
+            if (clients[i].dead)
+                drop_client(&clients[i]);
         }
         flush();
     }
