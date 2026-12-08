@@ -7,10 +7,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
-
-#define QUEUE_MAX 256
 
 struct vb_window {
     uint32_t id;
@@ -28,8 +27,9 @@ static int screen_w, screen_h;
 static int server_version;
 static int work_x, work_y, work_w, work_h;
 static struct vb_window *windows;
-static struct vb_msg queue[QUEUE_MAX];
-static int queue_head, queue_count;
+static struct vb_msg *queue;
+static size_t queue_head, queue_count, queue_cap;
+static int screen_scale = 100;
 static char inbuf[sizeof(struct vb_msg)];
 static size_t inhave;
 static unsigned shm_counter;
@@ -90,12 +90,35 @@ static int read_msg(struct vb_msg *out, int timeout_ms)
 
 static void enqueue(const struct vb_msg *m)
 {
-    if (queue_count == QUEUE_MAX) {
-        queue_head = (queue_head + 1) % QUEUE_MAX;
-        queue_count--;
+    if (queue_count == queue_cap) {
+        size_t cap = queue_cap ? queue_cap * 2 : 64;
+        struct vb_msg *grown = malloc(cap * sizeof(*grown));
+        if (!grown)
+            return;
+        for (size_t i = 0; i < queue_count; i++)
+            grown[i] = queue[(queue_head + i) % queue_cap];
+        free(queue);
+        queue = grown;
+        queue_cap = cap;
+        queue_head = 0;
     }
-    queue[(queue_head + queue_count) % QUEUE_MAX] = *m;
+    queue[(queue_head + queue_count) % queue_cap] = *m;
     queue_count++;
+}
+
+static int wait_token(uint32_t type, int token, struct vb_msg *out)
+{
+    for (;;) {
+        struct vb_msg m;
+        int r = read_msg(&m, 5000);
+        if (r <= 0)
+            return -1;
+        if (m.type == type && m.b == token) {
+            *out = m;
+            return 0;
+        }
+        enqueue(&m);
+    }
 }
 
 static int wait_for(uint32_t type, const char *text, struct vb_msg *out)
@@ -154,6 +177,7 @@ int vb_connect(void)
     server_version = version;
     screen_w = r.a;
     screen_h = r.b;
+    screen_scale = r.d > 0 ? r.d : 100;
     work_x = 0;
     work_y = 0;
     work_w = r.a;
@@ -180,7 +204,9 @@ void vb_disconnect(void)
     if (sock >= 0)
         close(sock);
     sock = -1;
-    queue_count = 0;
+    free(queue);
+    queue = NULL;
+    queue_head = queue_count = queue_cap = 0;
     inhave = 0;
 }
 
@@ -385,14 +411,214 @@ int vb_server_version(void)
 
 void vb_set_mode(int width, int height)
 {
-    if (sock < 0 || server_version < 3)
-        return;
+    vb_set_mode_scale(width, height, 0);
+}
+
+int vb_set_mode_scale(int width, int height, int scale)
+{
+    if (sock < 0 || server_version < 3 || (scale != 0 && server_version < 4))
+        return -1;
     struct vb_msg m;
     memset(&m, 0, sizeof(m));
     m.type = VB_SET_MODE;
     m.a = width;
     m.b = height;
-    send_msg(&m);
+    m.c = scale;
+    return send_msg(&m);
+}
+
+int vb_screen_scale(void)
+{
+    return screen_scale;
+}
+
+int vb_window_move_to(struct vb_window *w, int x, int y)
+{
+    if (!w || sock < 0 || server_version < 4)
+        return -1;
+    simple(VB_MOVE_TO, w, x, y, 0, 0, NULL);
+    w->x = x;
+    w->y = y;
+    return 0;
+}
+
+static int blob_send(const char *mime, const void *data, size_t size, char *name, size_t name_size)
+{
+    size_t mime_len = mime ? strlen(mime) : 0, total = mime_len + size;
+    if (!total)
+        return -1;
+    snprintf(name, name_size, "/vbc-%d-%u", (int)getpid(), shm_counter++);
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (fd < 0)
+        return -1;
+    if (ftruncate(fd, (off_t)total) < 0) {
+        close(fd);
+        shm_unlink(name);
+        return -1;
+    }
+    void *map = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (map == MAP_FAILED || !map) {
+        shm_unlink(name);
+        return -1;
+    }
+    if (mime_len)
+        memcpy(map, mime, mime_len);
+    if (size)
+        memcpy((unsigned char *)map + mime_len, data, size);
+    munmap(map, total);
+    return 0;
+}
+
+static int blob_receive(const char *name, size_t mime_len, char *mime_out, size_t mime_size, void **data,
+                        size_t *size)
+{
+    int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0)
+        return -1;
+    struct stat st;
+    if (fstat(fd, &st) < 0 || st.st_size < 0 || mime_len > (size_t)st.st_size) {
+        close(fd);
+        shm_unlink(name);
+        return -1;
+    }
+    size_t total = (size_t)st.st_size;
+    const unsigned char *map = NULL;
+    if (total) {
+        void *m = mmap(NULL, total, PROT_READ, MAP_SHARED, fd, 0);
+        if (m == MAP_FAILED || !m) {
+            close(fd);
+            shm_unlink(name);
+            return -1;
+        }
+        map = m;
+    }
+    close(fd);
+    size_t len = total - mime_len;
+    unsigned char *copy = data ? malloc(len + 1) : NULL;
+    if (data && !copy) {
+        if (map)
+            munmap((void *)map, total);
+        shm_unlink(name);
+        return -1;
+    }
+    if (mime_out && mime_size) {
+        size_t n = mime_len < mime_size - 1 ? mime_len : mime_size - 1;
+        if (n)
+            memcpy(mime_out, map, n);
+        mime_out[n] = 0;
+    }
+    if (copy) {
+        if (len)
+            memcpy(copy, map + mime_len, len);
+        copy[len] = 0;
+        *data = copy;
+        *size = len;
+    }
+    if (map)
+        munmap((void *)map, total);
+    shm_unlink(name);
+    return 0;
+}
+
+int vb_clipboard_set(const char *mime, const void *data, size_t size)
+{
+    if (sock < 0 || server_version < 4 || (!data && size))
+        return -1;
+    if (!mime)
+        mime = VB_MIME_TEXT;
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = VB_CLIPBOARD_SET;
+    m.a = (int)strlen(mime);
+    if (blob_send(mime, data, size, m.text, sizeof(m.text)) < 0)
+        return -1;
+    char name[VB_TEXT_MAX];
+    memcpy(name, m.text, sizeof(name));
+    struct vb_msg r;
+    int ok = send_msg(&m) == 0 && wait_for(VB_BLOB_ACK, name, &r) == 0 && r.a == 0;
+    shm_unlink(name);
+    return ok ? 0 : -1;
+}
+
+int vb_clipboard_set_text(const char *text)
+{
+    return vb_clipboard_set(VB_MIME_TEXT, text, text ? strlen(text) : 0);
+}
+
+int vb_clipboard_clear(void)
+{
+    if (sock < 0 || server_version < 4)
+        return -1;
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = VB_CLIPBOARD_SET;
+    struct vb_msg r;
+    return send_msg(&m) == 0 && wait_for(VB_BLOB_ACK, "", &r) == 0 && r.a == 0 ? 0 : -1;
+}
+
+int vb_clipboard_request(const char *mime, char *mime_out, size_t mime_size, void **data, size_t *size)
+{
+    if (sock < 0 || server_version < 4 || !data || !size)
+        return -1;
+    static int token;
+    int my = ++token;
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = VB_CLIPBOARD_REQUEST;
+    m.a = my;
+    if (mime)
+        snprintf(m.text, sizeof(m.text), "%s", mime);
+    struct vb_msg r;
+    if (send_msg(&m) < 0 || wait_token(VB_CLIPBOARD_DATA, my, &r) < 0 || !r.c || !r.text[0])
+        return -1;
+    r.text[VB_TEXT_MAX - 1] = 0;
+    return blob_receive(r.text, (size_t)r.a, mime_out, mime_size, data, size);
+}
+
+char *vb_clipboard_request_text(void)
+{
+    void *data = NULL;
+    size_t size = 0;
+    if (vb_clipboard_request(VB_MIME_TEXT, NULL, 0, &data, &size) < 0)
+        return NULL;
+    return data;
+}
+
+int vb_dnd_start(struct vb_window *source, const char *mime, const void *data, size_t size)
+{
+    if (!source || sock < 0 || server_version < 4 || (!data && size))
+        return -1;
+    if (!mime)
+        mime = VB_MIME_TEXT;
+    struct vb_msg m;
+    memset(&m, 0, sizeof(m));
+    m.type = VB_DND_START;
+    m.window = source->id;
+    m.a = (int)strlen(mime);
+    if (blob_send(mime, data, size, m.text, sizeof(m.text)) < 0)
+        return -1;
+    char name[VB_TEXT_MAX];
+    memcpy(name, m.text, sizeof(name));
+    struct vb_msg r;
+    int ok = send_msg(&m) == 0 && wait_for(VB_BLOB_ACK, name, &r) == 0 && r.a == 0;
+    shm_unlink(name);
+    return ok ? 0 : -1;
+}
+
+void vb_dnd_reply(struct vb_window *target, bool accept)
+{
+    if (server_version >= 4)
+        simple(VB_DND_REPLY, target, accept ? 1 : 0, 0, 0, 0, NULL);
+}
+
+void vb_event_release(struct vb_event *event)
+{
+    if (!event)
+        return;
+    free(event->data);
+    event->data = NULL;
+    event->size = 0;
 }
 
 int vb_window_resize(struct vb_window *w, int width, int height)
@@ -535,17 +761,64 @@ static bool convert(const struct vb_msg *m, struct vb_event *e)
     case VB_SCREEN:
         screen_w = m->a;
         screen_h = m->b;
+        if (m->c > 0)
+            screen_scale = m->c;
         e->type = VB_EVENT_SCREEN;
         e->width = m->a;
         e->height = m->b;
+        e->scale = screen_scale;
         e->window = NULL;
         return true;
     case VB_ERROR:
         if (strncmp(m->text, "mode", sizeof(m->text)) != 0)
             return false;
-        e->type = VB_EVENT_SCREEN;
+        e->type = VB_EVENT_MODE_FAILED;
+        e->width = screen_w;
+        e->height = screen_h;
+        e->scale = screen_scale;
         e->window = NULL;
         return true;
+    case VB_CLIPBOARD_CHANGED:
+        e->type = VB_EVENT_CLIPBOARD_CHANGED;
+        e->accepted = m->a != 0;
+        e->own = m->b != 0;
+        memcpy(e->mime, m->text, sizeof(e->mime));
+        e->mime[sizeof(e->mime) - 1] = 0;
+        e->window = NULL;
+        return true;
+    case VB_DND_ENTER:
+        e->type = VB_EVENT_DND_ENTER;
+        e->x = m->a;
+        e->y = m->b;
+        memcpy(e->mime, m->text, sizeof(e->mime));
+        e->mime[sizeof(e->mime) - 1] = 0;
+        break;
+    case VB_DND_MOTION:
+        e->type = VB_EVENT_DND_MOTION;
+        e->x = m->a;
+        e->y = m->b;
+        break;
+    case VB_DND_LEAVE:
+        e->type = VB_EVENT_DND_LEAVE;
+        break;
+    case VB_DND_DROP: {
+        char name[VB_TEXT_MAX];
+        memcpy(name, m->text, sizeof(name));
+        name[sizeof(name) - 1] = 0;
+        e->type = VB_EVENT_DND_DROP;
+        e->x = m->a;
+        e->y = m->b;
+        if (blob_receive(name, (size_t)m->c, e->mime, sizeof(e->mime), &e->data, &e->size) < 0) {
+            e->data = NULL;
+            e->size = 0;
+        }
+        break;
+    }
+    case VB_DND_FINISHED:
+        e->type = VB_EVENT_DND_FINISHED;
+        e->accepted = m->a != 0;
+        e->cancelled = m->b != 0;
+        break;
     case VB_WORKAREA:
         work_x = m->a;
         work_y = m->b;
@@ -583,7 +856,7 @@ int vb_next_event(struct vb_event *event, int timeout_ms)
     }
     while (queue_count) {
         struct vb_msg m = queue[queue_head];
-        queue_head = (queue_head + 1) % QUEUE_MAX;
+        queue_head = (queue_head + 1) % queue_cap;
         queue_count--;
         if (convert(&m, event))
             return 1;

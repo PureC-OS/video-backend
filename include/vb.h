@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include "vb_proto.h"
 
@@ -19,7 +20,16 @@ enum vb_event_type {
     VB_EVENT_POPUP_DONE,
     VB_EVENT_CONFIGURE,
     VB_EVENT_SCREEN,
+    VB_EVENT_MODE_FAILED,
+    VB_EVENT_CLIPBOARD_CHANGED,
+    VB_EVENT_DND_ENTER,
+    VB_EVENT_DND_MOTION,
+    VB_EVENT_DND_LEAVE,
+    VB_EVENT_DND_DROP,
+    VB_EVENT_DND_FINISHED,
 };
+
+#define VB_MIME_TEXT "text/plain;charset=utf-8"
 
 struct vb_event {
     int type;
@@ -38,6 +48,13 @@ struct vb_event {
     char title[VB_TEXT_MAX];
     int width, height;
     int state;
+    int scale;
+    bool accepted;
+    bool cancelled;
+    bool own;
+    char mime[VB_TEXT_MAX];
+    void *data;
+    size_t size;
 };
 
 int vb_connect(void);
@@ -65,6 +82,19 @@ void vb_window_move(struct vb_window *window);
 void vb_window_raise(struct vb_window *window);
 int vb_server_version(void);
 void vb_set_mode(int width, int height);
+int vb_set_mode_scale(int width, int height, int scale);
+int vb_screen_scale(void);
+int vb_window_move_to(struct vb_window *window, int x, int y);
+
+int vb_clipboard_set(const char *mime, const void *data, size_t size);
+int vb_clipboard_set_text(const char *text);
+int vb_clipboard_clear(void);
+int vb_clipboard_request(const char *mime, char *mime_out, size_t mime_size, void **data, size_t *size);
+char *vb_clipboard_request_text(void);
+
+int vb_dnd_start(struct vb_window *source, const char *mime, const void *data, size_t size);
+void vb_dnd_reply(struct vb_window *target, bool accept);
+void vb_event_release(struct vb_event *event);
 int vb_window_resize(struct vb_window *window, int width, int height);
 void vb_window_set_state(struct vb_window *window, int state);
 void vb_window_start_resize(struct vb_window *window, uint32_t edges);

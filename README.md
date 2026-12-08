@@ -34,4 +34,21 @@ and its `.sig` to a GitHub release), then on PureC OS:
   Alt+F4 asks the focused window to close, Ctrl+Alt+Backspace stops videod
   and gives the screen back to the text consoles.
 
+Protocol v4 (v1-v3 clients keep working):
+
+- Live mode change: `SET_MODE` (width, height, scale in percent) applies the
+  mode, remaps the framebuffer, clamps windows and sends `SCREEN` (w, h,
+  scale) to every client before the new `WORKAREA`; the mode is saved in
+  `/config/display.ini`. `MOVE_TO` lets a client reposition its windows for
+  the new layout. Messages to clients are queued per client, never dropped.
+- Clipboard: `CLIPBOARD_SET` / `CLIPBOARD_REQUEST` with a mime type and data
+  of any size, passed in a shared-memory object (mime type followed by the
+  data). videod keeps its own copy, so paste works after the owner exits.
+  `CLIPBOARD_CHANGED` goes to every v4 client.
+- Drag and drop: `DND_START` while a button is held, then `DND_ENTER`,
+  `DND_MOTION`, `DND_LEAVE` to the window under the pointer (window-local
+  coordinates), the target answers `DND_REPLY`, on release `DND_DROP` (with
+  the payload) goes to an accepting target and `DND_FINISHED` to the source.
+  Escape cancels. Dropping inside the source window works too.
+
 Protocol: `include/vb_proto.h`. Client API: `include/vb.h`.
