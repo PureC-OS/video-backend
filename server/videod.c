@@ -25,6 +25,8 @@
 #define HID_TAB 0x2B
 #define HID_BACKSPACE 0x2A
 #define HID_F4 0x3D
+#define HID_ESCAPE 0x29
+#define OUT_LIMIT (16u << 20)
 
 #define COLOR_BORDER 0x3A3F4Bu
 #define COLOR_BORDER_FOCUS 0x5B8DEFu
@@ -41,7 +43,25 @@ struct client {
     size_t have;
     bool hello;
     bool tasks;
+    bool dead;
     int version;
+    char *out;
+    size_t out_len, out_cap;
+};
+
+struct blob {
+    char *mime;
+    unsigned char *data;
+    size_t size;
+};
+
+struct dnd_state {
+    bool active;
+    struct client *source;
+    uint32_t source_id;
+    struct window *target;
+    bool accepted;
+    struct blob blob;
 };
 
 struct window {
@@ -85,6 +105,12 @@ static bool cursor_shown;
 static int cursor_kind;
 static volatile sig_atomic_t quit;
 static struct rect workarea;
+static int screen_scale = 100;
+static uint32_t *line_buf;
+static struct blob clip;
+static bool clip_set;
+static struct dnd_state dnd;
+static unsigned blob_counter;
 
 static const char *const cursor_shape[CURSOR_H] = {
     "X           ", "XX          ", "X.X         ", "X..X        ", "X...X       ", "X....X      ",
@@ -195,6 +221,50 @@ static const char *const cursor_move[21] = {
     "                     ",
 };
 
+static const char *const cursor_drag[19] = {
+    "X                 ",
+    "XX                ",
+    "X.X               ",
+    "X..X              ",
+    "X...X             ",
+    "X....X            ",
+    "X.....X           ",
+    "X......X          ",
+    "X.......X         ",
+    "X........X        ",
+    "X.........X       ",
+    "X..........X      ",
+    "X......XXXXXXXXXXX",
+    "X...X..X    X....X",
+    "X..XX..X    X....X",
+    "X.X  X..X   X....X",
+    "XX   X..X   X....X",
+    "X     X..X  XXXXXX",
+    "      XXX         ",
+};
+
+static const char *const cursor_drop[19] = {
+    "X                 ",
+    "XX                ",
+    "X.X               ",
+    "X..X              ",
+    "X...X             ",
+    "X....X            ",
+    "X.....X           ",
+    "X......X          ",
+    "X.......X         ",
+    "X........X        ",
+    "X.........X       ",
+    "X..........X      ",
+    "X......XXXXXXXXXXX",
+    "X...X..X    X....X",
+    "X..XX..X    X.XX.X",
+    "X.X  X..X   X.XX.X",
+    "XX   X..X   X....X",
+    "X     X..X  XXXXXX",
+    "      XXX         ",
+};
+
 struct cursor_def {
     int w, h, hx, hy;
     const char *const *rows;
@@ -207,6 +277,8 @@ static const struct cursor_def cursors[VB_CURSOR_COUNT] = {
     [VB_CURSOR_RESIZE_NWSE] = {17, 17, 8, 8, cursor_nwse},
     [VB_CURSOR_RESIZE_NESW] = {17, 17, 8, 8, cursor_nesw},
     [VB_CURSOR_MOVE] = {21, 21, 10, 10, cursor_move},
+    [VB_CURSOR_DRAG] = {18, 19, 0, 0, cursor_drag},
+    [VB_CURSOR_DROP] = {18, 19, 0, 0, cursor_drop},
 };
 
 static struct rect cursor_box;
@@ -362,6 +434,8 @@ static int wanted_cursor(void)
                                                                                             : VB_CURSOR_RESIZE_NESW;
         return h ? VB_CURSOR_RESIZE_H : VB_CURSOR_RESIZE_V;
     }
+    if (dnd.active)
+        return dnd.target && dnd.accepted ? VB_CURSOR_DROP : VB_CURSOR_DRAG;
     if (drag)
         return VB_CURSOR_MOVE;
     const struct window *w = grab ? grab : hovered;
@@ -383,7 +457,7 @@ static void present(const struct rect *b)
             memcpy(dst, src, (size_t)(r.x1 - r.x0) * 4);
             continue;
         }
-        static uint32_t line[VB_MAX_SIZE];
+        uint32_t *line = line_buf;
         int n = r.x1 - r.x0;
         memcpy(line, src, (size_t)n * 4);
         for (int cx = 0; cx < d->w; cx++) {
@@ -450,11 +524,66 @@ static void flush(void)
         present(&box);
 }
 
+static void flush_out(struct client *c)
+{
+    size_t done = 0;
+    while (c->fd >= 0 && done < c->out_len) {
+        ssize_t n = send(c->fd, c->out + done, c->out_len - done, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (n <= 0) {
+            c->dead = true;
+            break;
+        }
+        done += (size_t)n;
+    }
+    if (done) {
+        memmove(c->out, c->out + done, c->out_len - done);
+        c->out_len -= done;
+    }
+}
+
 static void send_msg(struct client *c, const struct vb_msg *m)
 {
-    if (!c || c->fd < 0)
+    if (!c || c->fd < 0 || c->dead)
         return;
-    (void)send(c->fd, m, sizeof(*m), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (c->out_len)
+        flush_out(c);
+    const char *p = (const char *)m;
+    size_t left = sizeof(*m);
+    if (!c->out_len) {
+        ssize_t n = send(c->fd, p, left, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            c->dead = true;
+            return;
+        }
+        if (n > 0) {
+            p += n;
+            left -= (size_t)n;
+        }
+        if (!left)
+            return;
+    }
+    if (c->out_len + left > OUT_LIMIT) {
+        c->dead = true;
+        return;
+    }
+    if (c->out_len + left > c->out_cap) {
+        size_t cap = c->out_cap ? c->out_cap * 2 : 4096;
+        while (cap < c->out_len + left)
+            cap *= 2;
+        char *grown = realloc(c->out, cap);
+        if (!grown) {
+            c->dead = true;
+            return;
+        }
+        c->out = grown;
+        c->out_cap = cap;
+    }
+    memcpy(c->out + c->out_len, p, left);
+    c->out_len += left;
 }
 
 static void send_event(struct window *w, uint32_t type, int a, int b, int cc, int d, uint32_t e)
@@ -627,6 +756,8 @@ static struct window *find_window(struct client *c, uint32_t id)
     return NULL;
 }
 
+static void dnd_window_gone(const struct window *w);
+
 static void destroy_window(struct window *w)
 {
     int i = stack_index(w);
@@ -643,6 +774,7 @@ static void destroy_window(struct window *w)
         drag = NULL;
     if (resize_w == w)
         resize_w = NULL;
+    dnd_window_gone(w);
     if (focused == w) {
         focused = NULL;
         set_focus(next_focus(w));
@@ -783,6 +915,7 @@ static void minimize_window(struct window *w)
         drag = NULL;
     if (resize_w == w)
         resize_w = NULL;
+    dnd_window_gone(w);
     if (focused == w)
         set_focus(next_focus(w));
     send_task(w);

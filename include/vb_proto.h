@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 #define VB_SOCKET_PATH "/run/videod.sock"
-#define VB_PROTO_VERSION 3
+#define VB_PROTO_VERSION 4
 #define VB_PROTO_MIN_VERSION 1
 #define VB_TEXT_MAX 64
 #define VB_MAX_SIZE 4096
@@ -23,6 +23,11 @@ enum vb_request {
     VB_RESIZE_START,
     VB_CURSOR,
     VB_SET_MODE,
+    VB_CLIPBOARD_SET,
+    VB_CLIPBOARD_REQUEST,
+    VB_DND_START,
+    VB_DND_REPLY,
+    VB_MOVE_TO,
 };
 
 enum vb_state {
@@ -44,6 +49,8 @@ enum vb_cursor {
     VB_CURSOR_RESIZE_NWSE,
     VB_CURSOR_RESIZE_NESW,
     VB_CURSOR_MOVE,
+    VB_CURSOR_DRAG,
+    VB_CURSOR_DROP,
     VB_CURSOR_COUNT,
 };
 
@@ -74,6 +81,14 @@ enum vb_reply {
     VB_CONFIGURE,
     VB_RESIZED,
     VB_SCREEN,
+    VB_BLOB_ACK,
+    VB_CLIPBOARD_DATA,
+    VB_CLIPBOARD_CHANGED,
+    VB_DND_ENTER,
+    VB_DND_MOTION,
+    VB_DND_LEAVE,
+    VB_DND_DROP,
+    VB_DND_FINISHED,
 };
 
 enum vb_error {
@@ -126,7 +141,16 @@ struct vb_msg {
  *   SET_STATE window, a=vb_state: maximize, restore, fullscreen or minimize (version 3)
  *   RESIZE_START window, a=VB_EDGE_* bits: resize with the pointer while the left button is held (version 3)
  *   CURSOR   window, a=vb_cursor: pointer shape over this window (version 3)
- *   SET_MODE a=width b=height: change the display mode and remember it (version 3)
+ *   SET_MODE a=width b=height c=scale in percent (100 = 1x, 0 = keep): change the display mode and the
+ *            scale hint and remember them (version 3, scale in version 4)
+ *   MOVE_TO  window, a=x b=y: place the window (version 4)
+ *   CLIPBOARD_SET  a=mime length, text=shared memory name or "" to clear (version 4)
+ *            The client creates a memory object holding the mime type followed by the data (any size);
+ *            videod copies it, answers BLOB_ACK, and the client then unlinks the memory.
+ *   CLIPBOARD_REQUEST  a=token, text=wanted mime type ("" = any) (version 4)
+ *   DND_START window=source window, a=mime length, text=shared memory name (same layout as CLIPBOARD_SET):
+ *            start a drag while a button is held; answered by BLOB_ACK (a=0 started, -1 refused) (version 4)
+ *   DND_REPLY window=target window, a=1 accept / 0 reject: answer to DND_ENTER or DND_MOTION (version 4)
  *
  * Replies and events (videod -> client)
  *   WELCOME  a=screen width b=screen height c=version
@@ -144,6 +168,18 @@ struct vb_msg {
  *   CONFIGURE window, a=x b=y: the window was moved (sent when a move ends);
  *            version 3 also c=width d=height (0 = keep) e=vb_state: the size the window should take
  *   RESIZED  window, a=width b=height text=shared memory name: the new buffer of RESIZE is in use
- *   SCREEN   a=width b=height: the display mode changed (to every client); ERROR a=VB_ERR_SIZE text="mode"
- *            answers a SET_MODE that failed
+ *   SCREEN   a=width b=height c=scale in percent: the display mode changed (to every client, sent before the
+ *            new WORKAREA); ERROR a=VB_ERR_SIZE text="mode" answers a SET_MODE that failed
+ *   WELCOME also carries d=scale in percent (version 4)
+ *   BLOB_ACK a=0 ok / -1 failed, text=the shared memory name of the request (CLIPBOARD_SET, DND_START)
+ *   CLIPBOARD_DATA a=mime length b=token c=1 available / 0 empty, text=shared memory name made by videod:
+ *            mime type followed by the data; the client unlinks it after reading
+ *   CLIPBOARD_CHANGED a=1 set / 0 cleared b=1 if this client made the change c=mime length, text=mime type
+ *            (cut to 63 bytes): sent to every version 4 client
+ *   DND_ENTER window=target, a=x b=y (window coordinates) c=mime length, text=mime type (cut to 63 bytes)
+ *   DND_MOTION window=target, a=x b=y
+ *   DND_LEAVE window=target: the pointer left or the drag was cancelled
+ *   DND_DROP window=target, a=x b=y c=mime length, text=shared memory name made by videod: mime type followed
+ *            by the payload; the client unlinks it after reading; sent only if the target accepted
+ *   DND_FINISHED window=source, a=1 dropped on an accepting target / 0 not, b=1 cancelled with Escape
  */
