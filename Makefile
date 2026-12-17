@@ -8,7 +8,7 @@ OBJ := $(OUT)/obj
 LIB_DIR := $(BIN_DIR)/lib
 LIBPUREC := $(LIB_DIR)/libpurec.a
 CRT0 := $(LIB_DIR)/crt0.o
-LINKER_SCRIPT := $(ROOT_DIR)/linker-userspace.ld
+LINKER_SCRIPT := $(PUREC_ROOT)/linker-userspace.ld
 
 CFLAGS := $(CPPFLAGS) -I$(LIBC_DIR)/include/hosted -I$(CURDIR)/include $(USER_CFLAGS) -O2 -Wall -Wextra $(DEPFLAGS)
 
@@ -60,7 +60,7 @@ SIGN_KEY ?= $(HOME)/.config/purec-pkg/signing.pem
 
 package: all
 	rm -f $(OUT)/video-backend-*.pkg.tar.gz*
-	python3 $(ROOT_DIR)/mk/pkg/mkpkg.py --name video-backend --version $(VERSION)-$(PKGREL) \
+	python3 $(PUREC_ROOT)/mk/pkg/mkpkg.py --name video-backend --version $(VERSION)-$(PKGREL) \
 		--desc "Display server (videod) and its client library" -o $(OUT) --depend "libc" \
 		--file usr/bin/videod=$(OUT)/videod \
 		--file usr/lib/libvb.a=$(LIBVB) \
@@ -71,7 +71,7 @@ package: all
 		--file usr/include/vb_proto.h=$(CURDIR)/include/vb_proto.h \
 		--file usr/lib/init/system/videod.service=$(CURDIR)/units/videod.service \
 		--file usr/lib/init/system/graphical.target.wants/videod.service=$(CURDIR)/units/videod.service
-	if [ -f "$(SIGN_KEY)" ]; then python3 $(ROOT_DIR)/mk/pkg/pkgsign.py sign $(SIGN_KEY) $(PKG_FILE) $(PKG_FILE).sig; fi
+	if [ -f "$(SIGN_KEY)" ]; then python3 $(PUREC_ROOT)/mk/pkg/pkgsign.py sign $(SIGN_KEY) $(PKG_FILE) $(PKG_FILE).sig; fi
 	@ls -l $(OUT)/video-backend-*
 
 clean:
