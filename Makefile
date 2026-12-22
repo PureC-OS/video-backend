@@ -16,22 +16,23 @@ PROGRAMS := $(OUT)/videod
 LIBVB := $(OUT)/libvb.a
 
 WAYLAND_STAGE := $(BIN_DIR)/wayland-stage/usr
-COMPOSITOR := $(OUT)/videod-next
+COMPOSITOR := $(OUT)/videod
 PROTOCOLS := xdg-shell xdg-decoration-unstable-v1 purec-shell-v1
 GEN := $(OBJ)/protocol
 SERVER_HEADERS := $(PROTOCOLS:%=$(GEN)/%-server-protocol.h)
 CLIENT_HEADERS := $(PROTOCOLS:%=$(GEN)/%-client-protocol.h)
 PROTOCOL_OBJECTS := $(PROTOCOLS:%=$(GEN)/%-protocol.o)
 COMPOSITOR_OBJECTS := $(addprefix $(OBJ)/compositor/,data.o desktop.o main.o output.o seat.o shell.o surface.o)
-CFLAGS += -I$(WAYLAND_STAGE)/include -I$(GEN) -DVIDEOD_VERSION='"2.0.0-dev"' $(EXTRA_CFLAGS)
+CFLAGS += -I$(WAYLAND_STAGE)/include -I$(GEN) -DVIDEOD_VERSION='"$(VERSION)"' $(EXTRA_CFLAGS)
 WAYLAND_SERVER := $(WAYLAND_STAGE)/lib/libwayland-server.a $(WAYLAND_STAGE)/lib/libffi.a
 WAYLAND_CLIENT := $(WAYLAND_STAGE)/lib/libwayland-client.a $(WAYLAND_STAGE)/lib/libffi.a
 LIBGCC := $(shell $(CC) -print-libgcc-file-name)
 LIBM := $(LIB_DIR)/libm.a
 
-.PHONY: all clean package compositor
-SOMAJOR := $(firstword $(subst ., ,$(VERSION)))
-LIBVB_SO_REAL := $(OUT)/libvb.so.$(VERSION)
+.PHONY: all clean package demo
+LIBVB_VERSION := 1.4.0
+SOMAJOR := $(firstword $(subst ., ,$(LIBVB_VERSION)))
+LIBVB_SO_REAL := $(OUT)/libvb.so.$(LIBVB_VERSION)
 LIBVB_SO_NAME := $(OUT)/libvb.so.$(SOMAJOR)
 LIBVB_SO := $(OUT)/libvb.so
 
@@ -41,18 +42,24 @@ $(OBJ)/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(LIBVB): $(OBJ)/client/vb.o
+VB_PROTOCOL_OBJECTS := $(GEN)/xdg-shell-protocol.o $(GEN)/purec-shell-v1-protocol.o
+
+$(LIBVB): $(OBJ)/client/vb.o $(VB_PROTOCOL_OBJECTS) $(WAYLAND_CLIENT)
 	@mkdir -p $(@D)
 	rm -f $@
-	$(AR) rcs $@ $^
+	printf 'create $@\naddmod $(OBJ)/client/vb.o\naddmod $(GEN)/xdg-shell-protocol.o\naddmod $(GEN)/purec-shell-v1-protocol.o\naddlib $(WAYLAND_STAGE)/lib/libwayland-client.a\naddlib $(WAYLAND_STAGE)/lib/libffi.a\nsave\nend\n' | $(AR) -M
 
 $(OBJ)/client/vb-pic.o: client/vb.c
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(DYN_CFLAGS) -c $< -o $@
 
-$(LIBVB_SO_REAL): $(OBJ)/client/vb-pic.o $(LIB_DIR)/libpurec.so
+$(GEN)/%-protocol-pic.o: $(GEN)/%-protocol.c
+	$(CC) $(CFLAGS) $(DYN_CFLAGS) -c $< -o $@
+
+$(LIBVB_SO_REAL): $(OBJ)/client/vb-pic.o $(VB_PROTOCOL_OBJECTS:%.o=%-pic.o) $(WAYLAND_CLIENT) client/vb.map $(LIB_DIR)/libpurec.so
 	@mkdir -p $(@D)
-	$(LD) $(SHLIB_LDFLAGS) $(call SHLIB_SONAME,libvb.so.$(SOMAJOR)) -L$(LIB_DIR) -o $@ $(OBJ)/client/vb-pic.o $(DYN_LIBPUREC)
+	$(LD) $(SHLIB_LDFLAGS) $(call SHLIB_SONAME,libvb.so.$(SOMAJOR)) --version-script=client/vb.map -L$(LIB_DIR) -o $@ \
+		$(filter %.o,$^) $(WAYLAND_CLIENT) $(DYN_LIBPUREC) $(LIBGCC)
 
 $(LIBVB_SO_NAME): $(LIBVB_SO_REAL)
 	ln -sf $(notdir $<) $@
@@ -63,10 +70,7 @@ $(LIBVB_SO): $(LIBVB_SO_NAME)
 $(LIB_DIR)/libpurec.so:
 	$(MAKE) -C $(LIBC_DIR)
 
-$(OUT)/videod: $(OBJ)/server/videod.o $(CRT0) $(LIBPUREC) $(LINKER_SCRIPT)
-	$(LD) -T $(LINKER_SCRIPT) -o $@ $(CRT0) $(OBJ)/server/videod.o $(LIBPUREC)
-
-compositor: $(COMPOSITOR) $(OUT)/wl-demo
+demo: $(OUT)/wl-demo
 
 $(GEN)/%-server-protocol.h: protocol/%.xml
 	@mkdir -p $(@D)
@@ -85,7 +89,7 @@ $(GEN)/%-protocol.o: $(GEN)/%-protocol.c
 
 $(COMPOSITOR_OBJECTS): $(SERVER_HEADERS)
 $(OBJ)/compositor/seat.o: compositor/keymap.xkb
-$(OBJ)/demo/wl-demo.o: $(CLIENT_HEADERS)
+$(OBJ)/demo/wl-demo.o $(OBJ)/client/vb.o $(OBJ)/client/vb-pic.o: $(CLIENT_HEADERS)
 
 $(COMPOSITOR): $(COMPOSITOR_OBJECTS) $(PROTOCOL_OBJECTS) $(WAYLAND_SERVER) $(CRT0) $(LIBPUREC) $(LINKER_SCRIPT)
 	$(LD) -T $(LINKER_SCRIPT) -o $@ $(CRT0) $(COMPOSITOR_OBJECTS) $(PROTOCOL_OBJECTS) \
@@ -107,8 +111,8 @@ package: all
 		--desc "Display server (videod) and its client library" -o $(OUT) --depend "libc" \
 		--file usr/bin/videod=$(OUT)/videod \
 		--file usr/lib/libvb.a=$(LIBVB) \
-		--file usr/lib/libvb.so.$(VERSION)=$(LIBVB_SO_REAL) \
-		--link usr/lib/libvb.so.$(SOMAJOR)=libvb.so.$(VERSION) \
+		--file usr/lib/libvb.so.$(LIBVB_VERSION)=$(LIBVB_SO_REAL) \
+		--link usr/lib/libvb.so.$(SOMAJOR)=libvb.so.$(LIBVB_VERSION) \
 		--link usr/lib/libvb.so=libvb.so.$(SOMAJOR) \
 		--file usr/include/vb.h=$(CURDIR)/include/vb.h \
 		--file usr/include/vb_proto.h=$(CURDIR)/include/vb_proto.h \

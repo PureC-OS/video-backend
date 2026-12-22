@@ -985,7 +985,7 @@ static void window_configure(struct vb_window *w)
 {
     int width = w->next_width, height = w->next_height;
     bool resized = width > 0 && height > 0 && (width != w->told_width || height != w->told_height);
-    if (!resized && w->next_state == w->state && w->x == w->told_x && w->y == w->told_y)
+    if (!resized && w->next_state == w->state)
         return;
     struct vb_event_ex *event = event_push(VB_EVENT_CONFIGURE, w);
     if (!event)
@@ -1046,10 +1046,17 @@ static void window_placed(void *data, struct purec_window_v1 *window, uint32_t i
     w->id = id;
     w->x = x;
     w->y = y;
-    if (!w->configured || w->fresh) {
+    if (!w->configured || (x == w->told_x && y == w->told_y)) {
         w->told_x = x;
         w->told_y = y;
+        return;
     }
+    struct vb_event_ex *event = event_push(VB_EVENT_CONFIGURE, w);
+    if (!event)
+        return;
+    event->x = w->told_x = x;
+    event->y = w->told_y = y;
+    event->state = w->state;
 }
 
 static void window_dismissed(void *data, struct purec_window_v1 *window)
