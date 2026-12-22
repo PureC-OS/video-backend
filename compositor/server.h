@@ -220,6 +220,7 @@ void shell_screen_changed(void);
 void shell_focus_refresh(void);
 
 void desktop_init(void);
+void desktop_start(void);
 void desktop_committed(struct surface *surface);
 void desktop_surface_gone(struct surface *surface);
 struct surface *desktop_focus(void);

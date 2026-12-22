@@ -47,6 +47,7 @@ static int start(void)
     data_init();
     if (!output_init() || !seat_init())
         return 1;
+    desktop_start();
     mkdir(RUNTIME_DIR, 0755);
     setenv("XDG_RUNTIME_DIR", RUNTIME_DIR, 1);
     const char *socket = wl_display_add_socket_auto(server.display);

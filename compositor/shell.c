@@ -463,6 +463,8 @@ void shell_committed(struct surface *surface)
         t->x = t->anchor_rect.x1 - width;
     if (t->anchor & XDG_TOPLEVEL_RESIZE_EDGE_TOP)
         t->y = t->anchor_rect.y1 - height;
+    if (t->anchor)
+        desktop_placed(t);
     shell_damage(t);
     if (fresh) {
         desktop_placed(t);
