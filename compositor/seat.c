@@ -51,7 +51,7 @@ enum drag_kind {
 };
 
 static struct wl_list pointers, keyboards;
-static struct wl_event_source *input_source;
+static struct wl_event_source *input_source, *resize_timer;
 static int input_fd = -1;
 static struct surface *pointer_focus, *keyboard_focus;
 static double focus_x, focus_y;
@@ -218,11 +218,23 @@ static void resize_step(bool done)
         r.y1 = clamp_int(r.y1 + dy, r.y0 + min_h, r.y0 + max_h);
     uint32_t now = now_ms();
     bool changed = memcmp(&r, &drag_target, sizeof(r)) != 0;
-    if (!done && (!changed || now - drag_sent < RESIZE_MS))
+    if (!done && !changed)
         return;
+    if (!done && now - drag_sent < RESIZE_MS) {
+        wl_event_source_timer_update(resize_timer, (int)(RESIZE_MS - (now - drag_sent)));
+        return;
+    }
     drag_target = r;
     drag_sent = now;
     shell_resize(drag, r, drag_edges, done);
+}
+
+static int resize_late(void *data)
+{
+    (void)data;
+    if (dragging == DRAG_RESIZE)
+        resize_step(false);
+    return 0;
 }
 
 static void drag_step(bool done)
@@ -625,14 +637,17 @@ bool seat_init(void)
         return false;
     }
     input_source = wl_event_loop_add_fd(server.loop, input_fd, WL_EVENT_READABLE, input_ready, NULL);
+    resize_timer = wl_event_loop_add_timer(server.loop, resize_late, NULL);
     wl_global_create(server.display, &wl_seat_interface, 7, NULL, bind_seat);
-    return input_source != NULL;
+    return input_source && resize_timer;
 }
 
 void seat_finish(void)
 {
     if (input_source)
         wl_event_source_remove(input_source);
+    if (resize_timer)
+        wl_event_source_remove(resize_timer);
     if (input_fd >= 0)
         close(input_fd);
     input_fd = -1;
