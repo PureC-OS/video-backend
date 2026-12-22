@@ -9,6 +9,7 @@
 
 #define DAMAGE_RECTS 24
 #define FRAME_MS 16
+#define CURSOR_JOIN 64
 #define COLOR_BACKGROUND 0x11111Bu
 #define COLOR_TITLE 0x181825u
 #define COLOR_TITLE_ACTIVE 0x1E1E2Eu
@@ -36,7 +37,7 @@ static struct rect damage[DAMAGE_RECTS];
 static int damage_count;
 static struct rect cursor_box;
 static bool cursor_moved = true;
-static struct wl_event_source *timer;
+static struct wl_event_source *timer, *cursor_idle;
 static bool scheduled;
 static uint32_t last_frame;
 
@@ -93,12 +94,6 @@ void output_damage(int x, int y, int width, int height)
 void output_damage_all(void)
 {
     output_damage(0, 0, server.width, server.height);
-}
-
-void output_pointer_moved(void)
-{
-    cursor_moved = true;
-    output_schedule();
 }
 
 void output_schedule(void)
@@ -331,7 +326,13 @@ static void cursor_overlay(int y, const struct rect *r)
     }
 }
 
-static void present(const struct rect *r)
+static bool touches_cursor(const struct rect *r)
+{
+    struct rect shared = clip_rect(cursor_box, r);
+    return !rect_empty(&shared);
+}
+
+static void copy_out(const struct rect *r)
 {
     for (int y = r->y0; y < r->y1; y++) {
         uint32_t *dst = (uint32_t *)(uintptr_t)(fb.address + (uint64_t)y * fb.pitch_bytes) + r->x0;
@@ -344,7 +345,58 @@ static void present(const struct rect *r)
         }
         memcpy(dst, src, bytes);
     }
-    pc_fb_damage((uint32_t)r->x0, (uint32_t)r->y0, (uint32_t)(r->x1 - r->x0), (uint32_t)(r->y1 - r->y0));
+}
+
+static void present(const struct rect *rects, int count)
+{
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < count; i++)
+            if (touches_cursor(&rects[i]) == (pass == 0))
+                copy_out(&rects[i]);
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < count; i++) {
+            const struct rect *r = &rects[i];
+            if (touches_cursor(r) == (pass == 0))
+                pc_fb_damage((uint32_t)r->x0, (uint32_t)r->y0, (uint32_t)(r->x1 - r->x0),
+                             (uint32_t)(r->y1 - r->y0));
+        }
+}
+
+static int cursor_update(struct rect out[2])
+{
+    if (!cursor_moved)
+        return 0;
+    struct rect screen = {0, 0, server.width, server.height};
+    struct rect old = clip_rect(cursor_box, &screen);
+    cursor_box = cursor_rect();
+    cursor_moved = false;
+    struct rect now = clip_rect(cursor_box, &screen);
+    int count = 0;
+    if (!rect_empty(&now))
+        out[count++] = now;
+    if (rect_empty(&old))
+        return count;
+    if (count && old.x0 < now.x1 + CURSOR_JOIN && now.x0 < old.x1 + CURSOR_JOIN && old.y0 < now.y1 + CURSOR_JOIN &&
+        now.y0 < old.y1 + CURSOR_JOIN)
+        out[0] = join_rect(&old, &now);
+    else
+        out[count++] = old;
+    return count;
+}
+
+static void cursor_present(void *data)
+{
+    (void)data;
+    cursor_idle = NULL;
+    struct rect rects[2];
+    present(rects, cursor_update(rects));
+}
+
+void output_pointer_moved(void)
+{
+    cursor_moved = true;
+    if (!cursor_idle && back)
+        cursor_idle = wl_event_loop_add_idle(server.loop, cursor_present, NULL);
 }
 
 static bool surface_shown(struct surface *surface)
@@ -371,15 +423,11 @@ static int render(void *data)
     int composed = damage_count;
     for (int i = 0; i < composed; i++)
         compose(&damage[i]);
-    if (cursor_moved) {
-        struct rect old = cursor_box;
-        cursor_box = cursor_rect();
-        cursor_moved = false;
-        damage_add(old);
-        damage_add(cursor_box);
-    }
-    for (int i = 0; i < damage_count; i++)
-        present(&damage[i]);
+    struct rect moved[2];
+    int count = cursor_update(moved);
+    for (int i = 0; i < count; i++)
+        damage_add(moved[i]);
+    present(damage, damage_count);
     damage_count = 0;
     struct surface *surface;
     wl_list_for_each(surface, &server.surfaces, link)
@@ -446,7 +494,11 @@ void output_finish(void)
     if (timer)
         wl_event_source_remove(timer);
     timer = NULL;
+    if (cursor_idle)
+        wl_event_source_remove(cursor_idle);
+    cursor_idle = NULL;
     free(back);
+    back = NULL;
     free(line);
     pc_display_release();
 }
