@@ -1,5 +1,6 @@
 #include "server.h"
 #include "xdg-decoration-unstable-v1-server-protocol.h"
+#include "purec-shell-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +72,7 @@ static uint32_t *state_add(struct wl_array *states, uint32_t state)
 
 static void toplevel_configure(struct toplevel *t, int width, int height)
 {
+    desktop_placed(t);
     struct wl_array states;
     wl_array_init(&states);
     if (t->maximized)
@@ -97,8 +99,8 @@ static void toplevel_target(const struct toplevel *t, int *width, int *height)
         *width = server.width;
         *height = server.height;
     } else if (t->maximized) {
-        *width = server.width;
-        *height = server.height - (t->server_frame ? TITLE_HEIGHT : 0);
+        *width = server.workarea.x1 - server.workarea.x0;
+        *height = server.workarea.y1 - server.workarea.y0 - (t->server_frame ? TITLE_HEIGHT : 0);
     } else {
         *width = t->width;
         *height = t->height;
@@ -119,8 +121,8 @@ static void toplevel_settle(struct toplevel *t)
     if (t->fullscreen) {
         t->x = t->y = 0;
     } else if (t->maximized) {
-        t->x = 0;
-        t->y = t->server_frame ? TITLE_HEIGHT : 0;
+        t->x = server.workarea.x0;
+        t->y = server.workarea.y0 + (t->server_frame ? TITLE_HEIGHT : 0);
     }
 }
 
@@ -130,10 +132,12 @@ static struct surface *root_popup_focus(void)
     return top && top->xdg && top->xdg->surface && top->xdg->surface->mapped ? top->xdg->surface : NULL;
 }
 
-static void focus_refresh(void)
+void shell_focus_refresh(void)
 {
     struct surface *popup = root_popup_focus();
-    seat_keyboard_focus(popup ? popup : shell_visible(server.active) ? server.active->xdg->surface : NULL);
+    seat_keyboard_focus(popup                           ? popup
+                        : shell_visible(server.active) ? server.active->xdg->surface
+                                                       : desktop_focus());
 }
 
 void shell_activate(struct toplevel *t)
@@ -150,11 +154,14 @@ void shell_activate(struct toplevel *t)
         if (old) {
             toplevel_reconfigure(old);
             shell_damage(old);
+            desktop_task(old);
         }
         if (t)
             toplevel_reconfigure(t);
     }
-    focus_refresh();
+    if (t)
+        desktop_task(t);
+    shell_focus_refresh();
     seat_pointer_refresh();
 }
 
@@ -189,8 +196,12 @@ void shell_minimize(struct toplevel *t)
         return;
     shell_damage(t);
     t->minimized = true;
+    seat_toplevel_gone(t);
     if (server.active == t)
         shell_activate(top_visible());
+    else
+        seat_pointer_refresh();
+    desktop_task(t);
 }
 
 static void toplevel_set_mode(struct toplevel *t, bool maximized, bool fullscreen)
@@ -275,7 +286,7 @@ bool popups_dismiss_outside(struct wl_client *client)
         wl_list_init(&p->link);
         xdg_popup_send_popup_done(p->resource);
     }
-    focus_refresh();
+    shell_focus_refresh();
     return true;
 }
 
@@ -331,43 +342,73 @@ static enum frame_part frame_hit(const struct toplevel *t, int x, int y, uint32_
     return PART_TITLE;
 }
 
-struct hit shell_hit(int x, int y)
+static bool on_top(const struct toplevel *t)
 {
-    struct hit hit = {0};
+    return t->fullscreen && server.active == t;
+}
+
+static bool toplevels_hit(int x, int y, bool top, struct hit *hit)
+{
     struct toplevel *t;
     wl_list_for_each_reverse(t, &server.toplevels, link)
     {
-        if (!shell_visible(t))
+        if (!shell_visible(t) || on_top(t) != top)
             continue;
-        struct surface *surface = popups_pick(t->xdg, x, y, &hit.x, &hit.y);
+        struct surface *surface = popups_pick(t->xdg, x, y, &hit->x, &hit->y);
         int sx, sy;
         if (!surface && surface_position(t->xdg->surface, &sx, &sy))
-            surface = surface_pick(t->xdg->surface, x - sx, y - sy, &hit.x, &hit.y);
-        if (surface) {
-            hit.surface = surface;
-            hit.toplevel = t;
-            hit.part = PART_CLIENT;
-            return hit;
-        }
-        hit.part = frame_hit(t, x, y, &hit.edges);
-        if (hit.part != PART_NONE) {
-            hit.toplevel = t;
-            return hit;
+            surface = surface_pick(t->xdg->surface, x - sx, y - sy, &hit->x, &hit->y);
+        hit->part = surface ? PART_CLIENT : frame_hit(t, x, y, &hit->edges);
+        if (hit->part != PART_NONE) {
+            hit->surface = surface;
+            hit->toplevel = t;
+            return true;
         }
     }
+    return false;
+}
+
+struct hit shell_hit(int x, int y)
+{
+    struct hit hit = {0};
+    if (desktop_hit(PUREC_SHELL_V1_ROLE_POPUP, x, y, &hit) || toplevels_hit(x, y, true, &hit) ||
+        desktop_hit(PUREC_SHELL_V1_ROLE_PANEL, x, y, &hit) || toplevels_hit(x, y, false, &hit))
+        return hit;
+    desktop_hit(PUREC_SHELL_V1_ROLE_BACKGROUND, x, y, &hit);
     return hit;
 }
 
-static void toplevel_place(struct toplevel *t)
+void shell_place(struct toplevel *t, int width, int height)
 {
+    const struct rect *area = &server.workarea;
     int top = t->server_frame ? TITLE_HEIGHT : 0;
-    int free_x = max_int(server.width - t->width, 0), free_y = max_int(server.height - t->height - top, 0);
+    int free_x = max_int(area->x1 - area->x0 - width, 0), free_y = max_int(area->y1 - area->y0 - height - top, 0);
     int step = (cascade++ % 8) * 32;
-    t->x = min_int(free_x / 3 + step, free_x);
-    t->y = top + min_int(free_y / 3 + step, free_y);
+    t->x = area->x0 + min_int(free_x / 3 + step, free_x);
+    t->y = area->y0 + top + min_int(free_y / 3 + step, free_y);
     t->placed = true;
-    if (t->maximized || t->fullscreen)
-        t->saved = shell_client_rect(t);
+}
+
+void shell_screen_changed(void)
+{
+    struct toplevel *t;
+    wl_list_for_each(t, &server.toplevels, link)
+    {
+        if (t->maximized || t->fullscreen) {
+            toplevel_settle(t);
+            toplevel_reconfigure(t);
+        } else if (t->width) {
+            int top = server.workarea.y0 + (t->server_frame ? TITLE_HEIGHT : 0);
+            int x = clamp_int(t->x, 0, max_int(server.width - t->width, 0));
+            int y = clamp_int(t->y, top, max_int(server.height - t->height, top));
+            if (x != t->x || y != t->y) {
+                t->x = x;
+                t->y = y;
+                toplevel_reconfigure(t);
+            }
+        }
+    }
+    output_damage_all();
 }
 
 static void popup_configure(struct popup *p)
@@ -399,7 +440,7 @@ void shell_committed(struct surface *surface)
     struct rect g = surface_geometry(surface);
     if (xdg->popup) {
         if (xdg->popup->grabbed)
-            focus_refresh();
+            shell_focus_refresh();
         return;
     }
     struct toplevel *t = xdg->toplevel;
@@ -412,16 +453,22 @@ void shell_committed(struct surface *surface)
     shell_damage(t);
     t->width = width;
     t->height = height;
-    if (!t->placed)
-        toplevel_place(t);
+    if (!t->placed) {
+        shell_place(t, width, height);
+        if (t->maximized || t->fullscreen)
+            t->saved = shell_client_rect(t);
+    }
     toplevel_settle(t);
     if (t->anchor & XDG_TOPLEVEL_RESIZE_EDGE_LEFT)
         t->x = t->anchor_rect.x1 - width;
     if (t->anchor & XDG_TOPLEVEL_RESIZE_EDGE_TOP)
         t->y = t->anchor_rect.y1 - height;
     shell_damage(t);
-    if (fresh)
+    if (fresh) {
+        desktop_placed(t);
+        desktop_task(t);
         shell_activate(t);
+    }
 }
 
 void shell_unmapped(struct surface *surface)
@@ -432,6 +479,7 @@ void shell_unmapped(struct surface *surface)
     struct toplevel *t = xdg->toplevel;
     if (t) {
         shell_damage(t);
+        desktop_task_gone(t);
         t->width = t->height = 0;
         seat_toplevel_gone(t);
         if (server.active == t) {
@@ -442,7 +490,7 @@ void shell_unmapped(struct surface *surface)
     if (xdg->popup && xdg->popup->grabbed) {
         wl_list_remove(&xdg->popup->link);
         wl_list_init(&xdg->popup->link);
-        focus_refresh();
+        shell_focus_refresh();
     }
 }
 
@@ -471,6 +519,8 @@ static void toplevel_set_title(struct wl_client *client, struct wl_resource *res
     t->title = copy;
     if (t->server_frame)
         shell_damage(t);
+    if (toplevel_mapped(t))
+        desktop_task(t);
 }
 
 static void toplevel_set_app_id(struct wl_client *client, struct wl_resource *resource, const char *app_id)
@@ -600,6 +650,10 @@ static void toplevel_destroyed(struct wl_resource *resource)
 {
     struct toplevel *t = wl_resource_get_user_data(resource);
     shell_damage(t);
+    if (t->width)
+        desktop_task_gone(t);
+    if (t->window)
+        wl_resource_set_user_data(t->window, NULL);
     seat_toplevel_gone(t);
     if (t->xdg)
         t->xdg->toplevel = NULL;
@@ -740,7 +794,7 @@ static void popup_destroyed(struct wl_resource *resource)
     bool grabbed = p->grabbed;
     free(p);
     if (grabbed)
-        focus_refresh();
+        shell_focus_refresh();
     seat_pointer_refresh();
 }
 
@@ -766,6 +820,8 @@ static void get_toplevel(struct wl_client *client, struct wl_resource *resource,
         wl_client_post_no_memory(client);
         return;
     }
+    static uint32_t last_id;
+    t->id = ++last_id;
     t->resource = created;
     t->xdg = xdg;
     xdg->toplevel = t;

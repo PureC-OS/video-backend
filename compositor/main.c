@@ -43,6 +43,8 @@ static int start(void)
     signals[1] = wl_event_loop_add_signal(server.loop, SIGINT, on_signal, NULL);
     surfaces_init();
     shell_init();
+    desktop_init();
+    data_init();
     if (!output_init() || !seat_init())
         return 1;
     mkdir(RUNTIME_DIR, 0755);

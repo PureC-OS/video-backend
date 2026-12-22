@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="purec_shell_v1">
+  <interface name="purec_shell_v1" version="1">
+    <description summary="desktop parts that xdg-shell does not cover">
+      Used by the PureC OS desktop and by libvb: background, panels and desktop popups with absolute
+      positions, the list of windows, the work area and the display mode.
+    </description>
+    <enum name="role">
+      <entry name="normal" value="0" summary="an xdg_toplevel; the object only reports and sets its position"/>
+      <entry name="background" value="1" summary="below all windows, takes the keyboard when no window is active"/>
+      <entry name="panel" value="2" summary="above windows; a full-width panel shrinks the work area"/>
+      <entry name="popup" value="3" summary="above panels, dismissed by a press outside"/>
+    </enum>
+    <enum name="task_state" bitfield="true">
+      <entry name="focused" value="1"/>
+      <entry name="minimized" value="2"/>
+    </enum>
+    <enum name="error">
+      <entry name="role" value="0" summary="the surface cannot take this role"/>
+    </enum>
+    <request name="destroy" type="destructor"/>
+    <request name="get_window">
+      <description summary="give a surface a desktop role">
+        A negative position asks the compositor to choose. The placed event follows immediately.
+      </description>
+      <arg name="id" type="new_id" interface="purec_window_v1"/>
+      <arg name="surface" type="object" interface="wl_surface"/>
+      <arg name="role" type="uint" enum="role"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </request>
+    <request name="watch_tasks"/>
+    <request name="activate_task"><arg name="task" type="uint"/></request>
+    <request name="minimize_task"><arg name="task" type="uint"/></request>
+    <request name="set_mode">
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="scale" type="int" summary="percent, 0 keeps the current value"/>
+    </request>
+    <event name="screen">
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+      <arg name="scale" type="int"/>
+    </event>
+    <event name="workarea">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+      <arg name="width" type="int"/>
+      <arg name="height" type="int"/>
+    </event>
+    <event name="task">
+      <arg name="task" type="uint"/>
+      <arg name="state" type="uint" enum="task_state"/>
+      <arg name="title" type="string"/>
+    </event>
+    <event name="task_gone"><arg name="task" type="uint"/></event>
+    <event name="mode_failed"/>
+  </interface>
+  <interface name="purec_window_v1" version="1">
+    <request name="destroy" type="destructor"/>
+    <request name="move_to">
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </request>
+    <request name="raise"/>
+    <request name="set_shape"><arg name="shape" type="uint" summary="pointer shape over this surface"/></request>
+    <event name="placed">
+      <arg name="task" type="uint"/>
+      <arg name="x" type="int"/>
+      <arg name="y" type="int"/>
+    </event>
+    <event name="dismissed"/>
+  </interface>
+</protocol>

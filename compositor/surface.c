@@ -206,6 +206,11 @@ bool surface_position(struct surface *surface, int *x, int *y)
         oy += surface->sub_y;
         surface = surface->parent;
     }
+    if (surface && surface->layer) {
+        *x = ox + surface->layer->x;
+        *y = oy + surface->layer->y;
+        return true;
+    }
     if (!surface || !surface->xdg)
         return false;
     struct rect g = surface_geometry(surface);
@@ -292,6 +297,8 @@ static void surface_unmap(struct surface *surface)
     seat_surface_gone(surface);
     if (surface->xdg)
         shell_unmapped(surface);
+    if (surface->layer)
+        desktop_committed(surface);
 }
 
 static bool surface_upload(struct surface *surface, struct surface_state *state)
@@ -412,6 +419,8 @@ static void surface_apply(struct surface *surface, struct surface_state *state)
         if (surface_position(surface, &x, &y))
             output_damage(x + damage.x0, y + damage.y0, damage.x1 - damage.x0, damage.y1 - damage.y0);
     }
+    if (surface->layer && surface->mapped && (!was_mapped || resized))
+        desktop_committed(surface);
     if (!wl_list_empty(&surface->frames))
         output_schedule();
 }
@@ -557,6 +566,9 @@ static void surface_destroyed(struct wl_resource *resource)
     seat_surface_gone(surface);
     if (surface->xdg)
         shell_surface_gone(surface);
+    if (surface->layer)
+        desktop_surface_gone(surface);
+    data_surface_gone(surface);
     wl_list_for_each_safe(sub, next, &surface->subs, sub_link)
         sub_detach(sub);
     sub_detach(surface);

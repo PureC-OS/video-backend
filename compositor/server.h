@@ -41,11 +41,13 @@ enum surface_role {
     ROLE_TOPLEVEL,
     ROLE_POPUP,
     ROLE_SUBSURFACE,
-    ROLE_CURSOR
+    ROLE_CURSOR,
+    ROLE_LAYER
 };
 
 struct toplevel;
 struct popup;
+struct layer;
 
 struct surface {
     struct wl_resource *resource;
@@ -61,6 +63,8 @@ struct surface {
     struct rect geometry;
     bool has_geometry;
     struct xdg_surface *xdg;
+    struct layer *layer;
+    int shape;
     struct surface *parent;
     struct wl_list subs;
     struct wl_list sub_link;
@@ -88,6 +92,8 @@ struct toplevel {
     struct wl_resource *decoration;
     struct wl_list link;
     char *title;
+    uint32_t id;
+    struct wl_resource *window;
     int x, y;
     int width, height;
     int min_w, min_h, max_w, max_h;
@@ -105,6 +111,14 @@ struct popup {
     bool grabbed;
 };
 
+struct layer {
+    struct wl_resource *resource;
+    struct surface *surface;
+    uint32_t role, id;
+    int x, y;
+    struct wl_list link;
+};
+
 enum frame_part {
     PART_NONE,
     PART_CLIENT,
@@ -118,6 +132,7 @@ enum frame_part {
 struct hit {
     struct surface *surface;
     struct toplevel *toplevel;
+    struct layer *layer;
     enum frame_part part;
     uint32_t edges;
     double x, y;
@@ -128,7 +143,9 @@ struct server {
     struct wl_event_loop *loop;
     struct wl_list toplevels;
     struct wl_list surfaces;
-    int width, height;
+    struct wl_list layers;
+    int width, height, scale;
+    struct rect workarea;
     int pointer_x, pointer_y;
     struct surface *cursor;
     int cursor_hot_x, cursor_hot_y;
@@ -145,7 +162,10 @@ enum cursor_shape {
     CURSOR_RESIZE_V,
     CURSOR_RESIZE_NWSE,
     CURSOR_RESIZE_NESW,
-    CURSOR_MOVE
+    CURSOR_MOVE,
+    CURSOR_DRAG,
+    CURSOR_DROP,
+    CURSOR_COUNT
 };
 
 extern struct server server;
@@ -163,6 +183,7 @@ void output_damage(int x, int y, int width, int height);
 void output_damage_all(void);
 void output_schedule(void);
 void output_pointer_moved(void);
+bool output_set_mode(int width, int height, int scale);
 
 void surfaces_init(void);
 struct surface *surface_from(struct wl_resource *resource);
@@ -194,6 +215,27 @@ struct hit shell_hit(int x, int y);
 void popup_position(const struct popup *popup, int *x, int *y);
 bool popups_dismiss_outside(struct wl_client *client);
 struct popup *popup_top_grab(void);
+void shell_place(struct toplevel *toplevel, int width, int height);
+void shell_screen_changed(void);
+void shell_focus_refresh(void);
+
+void desktop_init(void);
+void desktop_committed(struct surface *surface);
+void desktop_surface_gone(struct surface *surface);
+struct surface *desktop_focus(void);
+struct layer *desktop_hit(uint32_t role, int x, int y, struct hit *hit);
+void desktop_press(const struct layer *under);
+void desktop_task(const struct toplevel *toplevel);
+void desktop_task_gone(const struct toplevel *toplevel);
+void desktop_placed(const struct toplevel *toplevel);
+void desktop_screen(void);
+
+void data_init(void);
+void data_focus(struct wl_client *client);
+bool data_dragging(void);
+void data_drag_motion(void);
+void data_drag_end(bool cancel);
+void data_surface_gone(struct surface *surface);
 
 bool seat_init(void);
 void seat_finish(void);
@@ -204,3 +246,6 @@ void seat_pointer_refresh(void);
 void seat_begin_move(struct toplevel *toplevel);
 void seat_begin_resize(struct toplevel *toplevel, uint32_t edges);
 bool seat_button_down(void);
+void seat_drag_started(void);
+void seat_drag_ended(void);
+void seat_shape(int shape);

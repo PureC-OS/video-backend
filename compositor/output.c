@@ -1,6 +1,7 @@
 #include "cursors.h"
 #include "font.h"
 #include "server.h"
+#include "purec-shell-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,6 +57,7 @@ static const struct cursor_art arts[] = {
     [CURSOR_ARROW] = {12, 19, 0, 0, art_arrow},       [CURSOR_RESIZE_H] = {21, 11, 10, 5, art_h},
     [CURSOR_RESIZE_V] = {11, 21, 5, 10, art_v},       [CURSOR_RESIZE_NWSE] = {17, 17, 8, 8, art_nwse},
     [CURSOR_RESIZE_NESW] = {17, 17, 8, 8, art_nesw},  [CURSOR_MOVE] = {21, 21, 10, 10, art_move},
+    [CURSOR_DRAG] = {18, 19, 0, 0, art_drag},         [CURSOR_DROP] = {18, 19, 0, 0, art_drop},
 };
 
 static struct fb_map_info fb;
@@ -308,20 +310,37 @@ static void draw_popups(struct xdg_surface *xdg, const struct rect *clip)
     }
 }
 
-static void compose(const struct rect *clip)
+static void draw_layers(uint32_t role, const struct rect *clip)
 {
-    fill(*clip, clip, COLOR_BACKGROUND);
+    struct layer *layer;
+    wl_list_for_each(layer, &server.layers, link)
+        if (layer->role == role && layer->surface)
+            draw_surface(layer->surface, layer->x, layer->y, clip);
+}
+
+static void draw_toplevels(bool top, const struct rect *clip)
+{
     struct toplevel *t;
     wl_list_for_each(t, &server.toplevels, link)
     {
         int x, y;
-        if (!shell_visible(t))
+        if (!shell_visible(t) || (t->fullscreen && server.active == t) != top)
             continue;
         draw_frame(t, clip);
         if (surface_position(t->xdg->surface, &x, &y))
             draw_surface(t->xdg->surface, x, y, clip);
         draw_popups(t->xdg, clip);
     }
+}
+
+static void compose(const struct rect *clip)
+{
+    fill(*clip, clip, COLOR_BACKGROUND);
+    draw_layers(PUREC_SHELL_V1_ROLE_BACKGROUND, clip);
+    draw_toplevels(false, clip);
+    draw_layers(PUREC_SHELL_V1_ROLE_PANEL, clip);
+    draw_toplevels(true, clip);
+    draw_layers(PUREC_SHELL_V1_ROLE_POPUP, clip);
 }
 
 static bool cursor_custom(void)
@@ -462,6 +481,8 @@ static bool surface_shown(struct surface *surface)
         return server.cursor == surface;
     while (surface->role == ROLE_SUBSURFACE && surface->parent)
         surface = surface->parent;
+    if (surface->layer)
+        return true;
     if (!surface->xdg)
         return false;
     struct xdg_surface *xdg = surface->xdg;
@@ -505,6 +526,18 @@ static void output_release(struct wl_client *client, struct wl_resource *resourc
 }
 
 static const struct wl_output_interface output_impl = {.release = output_release};
+static struct wl_list outputs;
+
+static void output_destroyed(struct wl_resource *resource)
+{
+    wl_list_remove(wl_resource_get_link(resource));
+}
+
+static void send_mode(struct wl_resource *resource)
+{
+    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, server.width, server.height,
+                        60000);
+}
 
 static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
 {
@@ -514,11 +547,11 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(resource, &output_impl, NULL, NULL);
+    wl_resource_set_implementation(resource, &output_impl, NULL, output_destroyed);
+    wl_list_insert(&outputs, wl_resource_get_link(resource));
     wl_output_send_geometry(resource, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, "PureC", "Framebuffer",
                             WL_OUTPUT_TRANSFORM_NORMAL);
-    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, server.width, server.height,
-                        60000);
+    send_mode(resource);
     if (version >= WL_OUTPUT_SCALE_SINCE_VERSION)
         wl_output_send_scale(resource, 1);
     if (version >= WL_OUTPUT_NAME_SINCE_VERSION)
@@ -527,24 +560,80 @@ static void bind_output(struct wl_client *client, void *data, uint32_t version, 
         wl_output_send_done(resource);
 }
 
+static bool buffers_make(const struct fb_map_info *info)
+{
+    uint32_t *next_back = malloc((size_t)info->width * info->height * 4);
+    uint32_t *next_line = malloc((size_t)info->width * 4);
+    if (!next_back || !next_line) {
+        free(next_back);
+        free(next_line);
+        return false;
+    }
+    free(back);
+    free(line);
+    back = next_back;
+    line = next_line;
+    fb = *info;
+    server.width = (int)fb.width;
+    server.height = (int)fb.height;
+    server.workarea = (struct rect){0, 0, server.width, server.height};
+    return true;
+}
+
+static bool map_screen(void)
+{
+    struct fb_map_info info;
+    int32_t rc = pc_fb_map(&info);
+    if (rc < 0 || info.bpp != 32 || !info.width || !info.height) {
+        syslog(LOG_ERR, "cannot map the framebuffer (%d)", (int)rc);
+        return false;
+    }
+    return buffers_make(&info);
+}
+
+bool output_set_mode(int width, int height, int scale)
+{
+    if (scale <= 0)
+        scale = server.scale;
+    bool same = width == server.width && height == server.height;
+    if (same && scale == server.scale)
+        return true;
+    int old_w = server.width, old_h = server.height;
+    if (!same && (width <= 0 || height <= 0 || pc_display_set_mode((uint32_t)width, (uint32_t)height, 32) < 0))
+        return false;
+    if (!same && !map_screen()) {
+        if (pc_display_set_mode((uint32_t)old_w, (uint32_t)old_h, 32) >= 0)
+            pc_fb_map(&fb);
+        return false;
+    }
+    server.scale = scale;
+    server.pointer_x = clamp_int(server.pointer_x, 0, server.width - 1);
+    server.pointer_y = clamp_int(server.pointer_y, 0, server.height - 1);
+    damage_count = 0;
+    cursor_box = (struct rect){0, 0, 0, 0};
+    output_damage_all();
+    output_pointer_moved();
+    struct wl_resource *resource;
+    wl_resource_for_each(resource, &outputs)
+    {
+        send_mode(resource);
+        if (wl_resource_get_version(resource) >= WL_OUTPUT_DONE_SINCE_VERSION)
+            wl_output_send_done(resource);
+    }
+    return true;
+}
+
 bool output_init(void)
 {
     int32_t rc = pc_display_claim();
+    wl_list_init(&outputs);
+    server.scale = 100;
     if (rc < 0) {
         syslog(LOG_ERR, "cannot claim the display (%d)", (int)rc);
         return false;
     }
-    rc = pc_fb_map(&fb);
-    if (rc < 0 || fb.bpp != 32 || !fb.width || !fb.height) {
-        syslog(LOG_ERR, "cannot map the framebuffer (%d)", (int)rc);
-        return false;
-    }
-    server.width = (int)fb.width;
-    server.height = (int)fb.height;
-    back = malloc((size_t)fb.width * fb.height * 4);
-    line = malloc((size_t)fb.width * 4);
     timer = wl_event_loop_add_timer(server.loop, render, NULL);
-    if (!back || !line || !timer)
+    if (!timer || !map_screen())
         return false;
     wl_global_create(server.display, &wl_output_interface, 4, NULL, bind_output);
     output_damage_all();

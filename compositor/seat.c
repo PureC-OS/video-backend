@@ -1,4 +1,5 @@
 #include "server.h"
+#include "purec-shell-v1-server-protocol.h"
 #include "xdg-shell-server-protocol.h"
 #include <stdlib.h>
 #include <string.h>
@@ -7,9 +8,12 @@
 #include <unistd.h>
 #include "libc/include/purec.h"
 
+#define KEY_ESC 1
 #define KEY_BACKSPACE 14
 #define KEY_TAB 15
 #define KEY_F4 62
+#define KEY_UP 103
+#define KEY_DOWN 108
 #define BTN_LEFT 0x110
 #define BTN_RIGHT 0x111
 #define BTN_MIDDLE 0x112
@@ -108,7 +112,7 @@ static void pointer_set_focus(struct surface *surface, double x, double y)
             }
     }
     pointer_focus = surface;
-    cursor_default(CURSOR_ARROW);
+    cursor_default(surface ? surface->shape : CURSOR_ARROW);
     if (!surface)
         return;
     uint32_t serial = wl_display_next_serial(server.display);
@@ -164,14 +168,33 @@ static struct hit pointer_update(void)
     pointer_set_focus(hit.surface, hit.x, hit.y);
     bool button = hit.part == PART_CLOSE || hit.part == PART_MAXIMIZE || hit.part == PART_MINIMIZE;
     set_hot(button ? hit.toplevel : NULL, button ? hit.part : PART_NONE);
+    if (hit.surface && !server.cursor && !server.cursor_hidden)
+        cursor_default(hit.surface->shape);
     if (!hit.surface)
         cursor_default(hit.part == PART_EDGE ? edge_cursor(hit.edges) : CURSOR_ARROW);
     return hit;
 }
 
+void seat_shape(int shape)
+{
+    cursor_default(shape);
+}
+
+void seat_drag_started(void)
+{
+    pointer_set_focus(NULL, 0, 0);
+    cursor_default(CURSOR_DRAG);
+}
+
+void seat_drag_ended(void)
+{
+    cursor_default(CURSOR_ARROW);
+    pointer_update();
+}
+
 void seat_pointer_refresh(void)
 {
-    if (dragging == DRAG_NONE && input_fd >= 0)
+    if (dragging == DRAG_NONE && input_fd >= 0 && !data_dragging())
         pointer_update();
 }
 
@@ -240,7 +263,7 @@ static int resize_late(void *data)
 static void drag_step(bool done)
 {
     if (dragging == DRAG_MOVE) {
-        int top = drag->server_frame ? TITLE_HEIGHT : 0;
+        int top = server.workarea.y0 + (drag->server_frame ? TITLE_HEIGHT : 0);
         int x = clamp_int(server.pointer_x - drag_x, 64 - drag->width, server.width - 64);
         int y = clamp_int(server.pointer_y - drag_y, top, server.height - 1);
         if (x != drag->x || y != drag->y)
@@ -249,6 +272,8 @@ static void drag_step(bool done)
         resize_step(done);
     }
     if (done) {
+        if (dragging == DRAG_MOVE)
+            desktop_placed(drag);
         dragging = DRAG_NONE;
         drag = NULL;
         cursor_default(CURSOR_ARROW);
@@ -287,7 +312,9 @@ static void send_wheel(uint32_t time, int notches)
         int version = wl_resource_get_version(resource);
         if (version >= WL_POINTER_AXIS_SOURCE_SINCE_VERSION)
             wl_pointer_send_axis_source(resource, WL_POINTER_AXIS_SOURCE_WHEEL);
-        if (version >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
+        if (version >= WL_POINTER_AXIS_VALUE120_SINCE_VERSION)
+            wl_pointer_send_axis_value120(resource, WL_POINTER_AXIS_VERTICAL_SCROLL, -notches * 120);
+        else if (version >= WL_POINTER_AXIS_DISCRETE_SINCE_VERSION)
             wl_pointer_send_axis_discrete(resource, WL_POINTER_AXIS_VERTICAL_SCROLL, -notches);
         wl_pointer_send_axis(resource, time, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(-notches * 15));
         pointer_frame(resource);
@@ -330,8 +357,11 @@ static void handle_buttons(uint32_t now_down, uint32_t time)
         struct hit hit = pointer_update();
         if (pressed && !buttons) {
             popups_dismiss_outside(hit.surface ? wl_resource_get_client(hit.surface->resource) : NULL);
+            desktop_press(hit.layer);
             if (hit.toplevel && server.active != hit.toplevel)
                 shell_activate(hit.toplevel);
+            else if (hit.layer && hit.layer->role == PUREC_SHELL_V1_ROLE_BACKGROUND && server.active)
+                shell_activate(NULL);
         }
         buttons ^= bit;
         if (pressed && hit.surface && hit.toplevel && i == 0 && (depressed & 8)) {
@@ -357,6 +387,15 @@ static void handle_mouse(const struct input_record *r)
     server.pointer_y = y;
     if (moved)
         output_pointer_moved();
+    if (data_dragging()) {
+        if (moved)
+            data_drag_motion();
+        if (!(r->buttons & 7u)) {
+            buttons = 0;
+            data_drag_end(false);
+        }
+        return;
+    }
     if (dragging != DRAG_NONE) {
         bool done = !(r->buttons & 1u);
         drag_step(done);
@@ -438,6 +477,26 @@ static void handle_key(const struct input_record *r)
             shell_cycle();
         return;
     }
+    if (data_dragging()) {
+        if (r->pressed && code == KEY_ESC)
+            data_drag_end(true);
+        return;
+    }
+    if (r->pressed && !r->repeat && (r->mods & MOD_GUI) && server.active && (code == KEY_UP || code == KEY_DOWN)) {
+        if (code == KEY_UP ? !server.active->maximized : server.active->maximized)
+            shell_toggle_maximized(server.active);
+        else if (code == KEY_DOWN)
+            shell_minimize(server.active);
+        return;
+    }
+    if (code && r->repeat && r->pressed && keyboard_focus) {
+        struct wl_resource *resource;
+        uint32_t serial = wl_display_next_serial(server.display);
+        wl_resource_for_each(resource, &keyboards)
+            if (same_client(resource, keyboard_focus) &&
+                wl_resource_get_version(resource) >= WL_KEYBOARD_KEY_STATE_REPEATED_SINCE_VERSION)
+                wl_keyboard_send_key(resource, serial, r->time_ms, code, WL_KEYBOARD_KEY_STATE_REPEATED);
+    }
     if (code && !r->repeat && keys_track(code, r->pressed) && keyboard_focus) {
         struct wl_resource *resource;
         uint32_t serial = wl_display_next_serial(server.display);
@@ -468,6 +527,7 @@ void seat_keyboard_focus(struct surface *surface)
                 wl_keyboard_send_leave(resource, serial, keyboard_focus->resource);
     }
     keyboard_focus = surface;
+    data_focus(surface ? wl_resource_get_client(surface->resource) : NULL);
     wl_resource_for_each(resource, &keyboards)
         if (same_client(resource, surface))
             keyboard_enter(resource);
@@ -595,7 +655,8 @@ static void get_keyboard(struct wl_client *client, struct wl_resource *resource,
     wl_keyboard_send_keymap(created, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, sizeof(keymap));
     close(fd);
     if (wl_resource_get_version(created) >= WL_KEYBOARD_REPEAT_INFO_SINCE_VERSION)
-        wl_keyboard_send_repeat_info(created, 30, 400);
+        wl_keyboard_send_repeat_info(
+            created, wl_resource_get_version(created) >= WL_KEYBOARD_KEY_STATE_REPEATED_SINCE_VERSION ? 0 : 30, 400);
     if (same_client(created, keyboard_focus))
         keyboard_enter(created);
 }
@@ -638,7 +699,7 @@ bool seat_init(void)
     }
     input_source = wl_event_loop_add_fd(server.loop, input_fd, WL_EVENT_READABLE, input_ready, NULL);
     resize_timer = wl_event_loop_add_timer(server.loop, resize_late, NULL);
-    wl_global_create(server.display, &wl_seat_interface, 7, NULL, bind_seat);
+    wl_global_create(server.display, &wl_seat_interface, 10, NULL, bind_seat);
     return input_source && resize_timer;
 }
 

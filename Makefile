@@ -17,12 +17,12 @@ LIBVB := $(OUT)/libvb.a
 
 WAYLAND_STAGE := $(BIN_DIR)/wayland-stage/usr
 COMPOSITOR := $(OUT)/videod-next
-PROTOCOLS := xdg-shell xdg-decoration-unstable-v1
+PROTOCOLS := xdg-shell xdg-decoration-unstable-v1 purec-shell-v1
 GEN := $(OBJ)/protocol
 SERVER_HEADERS := $(PROTOCOLS:%=$(GEN)/%-server-protocol.h)
 CLIENT_HEADERS := $(PROTOCOLS:%=$(GEN)/%-client-protocol.h)
 PROTOCOL_OBJECTS := $(PROTOCOLS:%=$(GEN)/%-protocol.o)
-COMPOSITOR_OBJECTS := $(addprefix $(OBJ)/compositor/,main.o output.o seat.o shell.o surface.o)
+COMPOSITOR_OBJECTS := $(addprefix $(OBJ)/compositor/,data.o desktop.o main.o output.o seat.o shell.o surface.o)
 CFLAGS += -I$(WAYLAND_STAGE)/include -I$(GEN) -DVIDEOD_VERSION='"2.0.0-dev"' $(EXTRA_CFLAGS)
 WAYLAND_SERVER := $(WAYLAND_STAGE)/lib/libwayland-server.a $(WAYLAND_STAGE)/lib/libffi.a
 WAYLAND_CLIENT := $(WAYLAND_STAGE)/lib/libwayland-client.a $(WAYLAND_STAGE)/lib/libffi.a
