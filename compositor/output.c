@@ -1,0 +1,452 @@
+#include "cursors.h"
+#include "font.h"
+#include "server.h"
+#include "xdg-shell-server-protocol.h"
+#include <stdlib.h>
+#include <string.h>
+#include <syslog.h>
+#include "libc/include/purec.h"
+
+#define DAMAGE_RECTS 24
+#define FRAME_MS 16
+#define COLOR_BACKGROUND 0x11111Bu
+#define COLOR_TITLE 0x181825u
+#define COLOR_TITLE_ACTIVE 0x1E1E2Eu
+#define COLOR_BORDER 0x313244u
+#define COLOR_BORDER_ACTIVE 0x5B8DEFu
+#define COLOR_TEXT 0xCDD6F4u
+#define COLOR_TEXT_DIM 0x7F849Cu
+#define COLOR_HOVER 0x313244u
+#define COLOR_CLOSE 0xD9455Fu
+
+struct cursor_art {
+    int width, height, hot_x, hot_y;
+    const char *const *rows;
+};
+
+static const struct cursor_art arts[] = {
+    [CURSOR_ARROW] = {12, 19, 0, 0, art_arrow},       [CURSOR_RESIZE_H] = {21, 11, 10, 5, art_h},
+    [CURSOR_RESIZE_V] = {11, 21, 5, 10, art_v},       [CURSOR_RESIZE_NWSE] = {17, 17, 8, 8, art_nwse},
+    [CURSOR_RESIZE_NESW] = {17, 17, 8, 8, art_nesw},  [CURSOR_MOVE] = {21, 21, 10, 10, art_move},
+};
+
+static struct fb_map_info fb;
+static uint32_t *back, *line;
+static struct rect damage[DAMAGE_RECTS];
+static int damage_count;
+static struct rect cursor_box;
+static bool cursor_moved = true;
+static struct wl_event_source *timer;
+static bool scheduled;
+static uint32_t last_frame;
+
+static struct rect clip_rect(struct rect r, const struct rect *to)
+{
+    r.x0 = max_int(r.x0, to->x0);
+    r.y0 = max_int(r.y0, to->y0);
+    r.x1 = min_int(r.x1, to->x1);
+    r.y1 = min_int(r.y1, to->y1);
+    return r;
+}
+
+static struct rect join_rect(const struct rect *a, const struct rect *b)
+{
+    return (struct rect){min_int(a->x0, b->x0), min_int(a->y0, b->y0), max_int(a->x1, b->x1),
+                         max_int(a->y1, b->y1)};
+}
+
+static int64_t area(const struct rect *r)
+{
+    return (int64_t)(r->x1 - r->x0) * (r->y1 - r->y0);
+}
+
+static void damage_add(struct rect r)
+{
+    struct rect screen = {0, 0, server.width, server.height};
+    r = clip_rect(r, &screen);
+    if (rect_empty(&r))
+        return;
+    for (int i = 0; i < damage_count;) {
+        struct rect both = join_rect(&damage[i], &r);
+        if (area(&both) <= area(&damage[i]) + area(&r)) {
+            r = both;
+            damage[i] = damage[--damage_count];
+            i = 0;
+        } else {
+            i++;
+        }
+    }
+    if (damage_count == DAMAGE_RECTS) {
+        for (int i = 0; i < damage_count; i++)
+            r = join_rect(&damage[i], &r);
+        damage_count = 0;
+    }
+    damage[damage_count++] = r;
+}
+
+void output_damage(int x, int y, int width, int height)
+{
+    damage_add((struct rect){x, y, x + width, y + height});
+    output_schedule();
+}
+
+void output_damage_all(void)
+{
+    output_damage(0, 0, server.width, server.height);
+}
+
+void output_pointer_moved(void)
+{
+    cursor_moved = true;
+    output_schedule();
+}
+
+void output_schedule(void)
+{
+    if (scheduled || !timer)
+        return;
+    scheduled = true;
+    uint32_t since = now_ms() - last_frame;
+    wl_event_source_timer_update(timer, since >= FRAME_MS ? 1 : (int)(FRAME_MS - since));
+}
+
+static uint32_t *back_row(int y)
+{
+    return back + (size_t)y * (size_t)server.width;
+}
+
+static void fill(struct rect r, const struct rect *clip, uint32_t color)
+{
+    r = clip_rect(r, clip);
+    for (int y = r.y0; y < r.y1; y++) {
+        uint32_t *row = back_row(y);
+        for (int x = r.x0; x < r.x1; x++)
+            row[x] = color;
+    }
+}
+
+static uint32_t blend_premultiplied(uint32_t src, uint32_t dst)
+{
+    uint32_t alpha = src >> 24;
+    if (alpha == 255)
+        return src & 0xFFFFFFu;
+    uint32_t keep = 255 - alpha;
+    uint32_t rb = (dst & 0xFF00FFu) * keep + 0x800080u;
+    uint32_t g = (dst & 0x00FF00u) * keep + 0x008000u;
+    rb = ((rb + ((rb >> 8) & 0xFF00FFu)) >> 8) & 0xFF00FFu;
+    g = ((g + ((g >> 8) & 0x00FF00u)) >> 8) & 0x00FF00u;
+    return (src & 0xFFFFFFu) + rb + g;
+}
+
+static uint32_t mix(uint32_t from, uint32_t to, uint32_t alpha)
+{
+    uint32_t out = 0;
+    for (int shift = 0; shift < 24; shift += 8) {
+        uint32_t a = (from >> shift) & 255, b = (to >> shift) & 255;
+        out |= ((a * (255 - alpha) + b * alpha + 127) / 255) << shift;
+    }
+    return out;
+}
+
+static void draw_surface(const struct surface *surface, int x, int y, const struct rect *clip)
+{
+    if (!surface->mapped)
+        return;
+    const struct surface *sub;
+    wl_list_for_each(sub, &surface->subs, sub_link)
+        if (sub->below)
+            draw_surface(sub, x + sub->sub_x, y + sub->sub_y, clip);
+    struct rect r = clip_rect((struct rect){x, y, x + surface->width, y + surface->height}, clip);
+    for (int row = r.y0; row < r.y1 && r.x0 < r.x1; row++) {
+        const uint32_t *src = surface->pixels + (size_t)(row - y) * (size_t)surface->width - x;
+        uint32_t *dst = back_row(row);
+        if (surface->opaque) {
+            memcpy(dst + r.x0, src + r.x0, (size_t)(r.x1 - r.x0) * 4);
+            continue;
+        }
+        for (int col = r.x0; col < r.x1; col++)
+            if (src[col] >> 24)
+                dst[col] = blend_premultiplied(src[col], dst[col]);
+    }
+    wl_list_for_each(sub, &surface->subs, sub_link)
+        if (!sub->below)
+            draw_surface(sub, x + sub->sub_x, y + sub->sub_y, clip);
+}
+
+static uint32_t next_code(const char **text)
+{
+    const unsigned char *s = (const unsigned char *)*text;
+    uint32_t code = *s++;
+    int more = code >= 0xF0 ? 3 : code >= 0xE0 ? 2 : code >= 0xC0 ? 1 : 0;
+    if (more)
+        code &= 0x3Fu >> more;
+    while (more-- && (*s & 0xC0) == 0x80)
+        code = code << 6 | (*s++ & 0x3Fu);
+    *text = (const char *)s;
+    return code;
+}
+
+static const struct glyph *find_glyph(uint32_t code)
+{
+    size_t low = 0, high = sizeof(font_glyphs) / sizeof(font_glyphs[0]);
+    while (low < high) {
+        size_t middle = (low + high) / 2;
+        if (font_glyphs[middle].code == code)
+            return &font_glyphs[middle];
+        if (font_glyphs[middle].code < code)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return code == '?' ? NULL : find_glyph('?');
+}
+
+static void draw_text(const char *text, int x, int y, int limit, uint32_t color, const struct rect *clip)
+{
+    while (*text) {
+        const struct glyph *g = find_glyph(next_code(&text));
+        if (!g || x + (int)g->width > limit)
+            return;
+        struct rect r = clip_rect((struct rect){x, y, x + (int)g->width, y + FONT_HEIGHT}, clip);
+        for (int row = r.y0; row < r.y1; row++) {
+            const uint8_t *src = font_pixels + g->offset + (size_t)(row - y) * g->width;
+            uint32_t *dst = back_row(row);
+            for (int col = r.x0; col < r.x1; col++)
+                if (src[col - x])
+                    dst[col] = mix(dst[col], color, src[col - x]);
+        }
+        x += (int)g->width;
+    }
+}
+
+static void draw_button(const struct toplevel *t, int left, int top, enum frame_part part, const struct rect *clip)
+{
+    bool hot = server.hot == t && server.hot_part == part;
+    uint32_t color = server.active == t || hot ? COLOR_TEXT : COLOR_TEXT_DIM;
+    if (hot)
+        fill((struct rect){left, top, left + 40, top + TITLE_HEIGHT}, clip,
+             part == PART_CLOSE ? COLOR_CLOSE : COLOR_HOVER);
+    int x = left + 15, y = top + 10;
+    if (part == PART_CLOSE) {
+        for (int i = 0; i < 10; i++) {
+            fill((struct rect){x + i, y + i, x + i + 2, y + i + 1}, clip, color);
+            fill((struct rect){x + 9 - i, y + i, x + 11 - i, y + i + 1}, clip, color);
+        }
+    } else if (part == PART_MAXIMIZE) {
+        fill((struct rect){x, y, x + 10, y + 1}, clip, color);
+        fill((struct rect){x, y + 9, x + 10, y + 10}, clip, color);
+        fill((struct rect){x, y, x + 1, y + 10}, clip, color);
+        fill((struct rect){x + 9, y, x + 10, y + 10}, clip, color);
+    } else {
+        fill((struct rect){x, y + 5, x + 10, y + 6}, clip, color);
+    }
+}
+
+static void draw_frame(const struct toplevel *t, const struct rect *clip)
+{
+    if (!t->server_frame || t->fullscreen)
+        return;
+    bool active = server.active == t;
+    struct rect frame = shell_frame_rect(t), client = shell_client_rect(t);
+    if (!t->maximized)
+        fill(frame, clip, active ? COLOR_BORDER_ACTIVE : COLOR_BORDER);
+    struct rect title = {client.x0, client.y0 - TITLE_HEIGHT, client.x1, client.y0};
+    fill(title, clip, active ? COLOR_TITLE_ACTIVE : COLOR_TITLE);
+    struct rect inner = clip_rect(title, clip);
+    if (rect_empty(&inner))
+        return;
+    draw_text(t->title ? t->title : "", title.x0 + 12, title.y0 + (TITLE_HEIGHT - FONT_HEIGHT) / 2, title.x1 - 128,
+              active ? COLOR_TEXT : COLOR_TEXT_DIM, &inner);
+    draw_button(t, title.x1 - 40, title.y0, PART_CLOSE, &inner);
+    draw_button(t, title.x1 - 80, title.y0, PART_MAXIMIZE, &inner);
+    draw_button(t, title.x1 - 120, title.y0, PART_MINIMIZE, &inner);
+}
+
+static void draw_popups(struct xdg_surface *xdg, const struct rect *clip)
+{
+    struct wl_resource *resource;
+    wl_resource_for_each(resource, &xdg->popups)
+    {
+        struct popup *p = wl_resource_get_user_data(resource);
+        int x, y;
+        if (!p->xdg)
+            continue;
+        if (p->xdg->surface && surface_position(p->xdg->surface, &x, &y))
+            draw_surface(p->xdg->surface, x, y, clip);
+        draw_popups(p->xdg, clip);
+    }
+}
+
+static void compose(const struct rect *clip)
+{
+    fill(*clip, clip, COLOR_BACKGROUND);
+    struct toplevel *t;
+    wl_list_for_each(t, &server.toplevels, link)
+    {
+        int x, y;
+        if (!shell_visible(t))
+            continue;
+        draw_frame(t, clip);
+        if (surface_position(t->xdg->surface, &x, &y))
+            draw_surface(t->xdg->surface, x, y, clip);
+        draw_popups(t->xdg, clip);
+    }
+}
+
+static bool cursor_custom(void)
+{
+    return server.cursor && server.cursor->mapped;
+}
+
+static struct rect cursor_rect(void)
+{
+    int x = server.pointer_x, y = server.pointer_y;
+    if (server.cursor_hidden)
+        return (struct rect){0, 0, 0, 0};
+    if (cursor_custom()) {
+        x -= server.cursor_hot_x;
+        y -= server.cursor_hot_y;
+        return (struct rect){x, y, x + server.cursor->width, y + server.cursor->height};
+    }
+    const struct cursor_art *art = &arts[server.cursor_shape];
+    x -= art->hot_x;
+    y -= art->hot_y;
+    return (struct rect){x, y, x + art->width, y + art->height};
+}
+
+static void cursor_overlay(int y, const struct rect *r)
+{
+    struct rect box = clip_rect(cursor_box, r);
+    for (int x = box.x0; x < box.x1; x++) {
+        int cx = x - cursor_box.x0, cy = y - cursor_box.y0;
+        uint32_t *pixel = &line[x - r->x0];
+        if (cursor_custom()) {
+            uint32_t src = server.cursor->pixels[(size_t)cy * (size_t)server.cursor->width + (size_t)cx];
+            *pixel = blend_premultiplied(server.cursor->opaque ? src | 0xFF000000u : src, *pixel);
+            continue;
+        }
+        char c = arts[server.cursor_shape].rows[cy][cx];
+        if (c != ' ')
+            *pixel = c == 'X' ? 0x000000u : 0xFFFFFFu;
+    }
+}
+
+static void present(const struct rect *r)
+{
+    for (int y = r->y0; y < r->y1; y++) {
+        uint32_t *dst = (uint32_t *)(uintptr_t)(fb.address + (uint64_t)y * fb.pitch_bytes) + r->x0;
+        const uint32_t *src = back_row(y) + r->x0;
+        size_t bytes = (size_t)(r->x1 - r->x0) * 4;
+        if (y >= cursor_box.y0 && y < cursor_box.y1 && cursor_box.x0 < r->x1 && cursor_box.x1 > r->x0) {
+            memcpy(line, src, bytes);
+            cursor_overlay(y, r);
+            src = line;
+        }
+        memcpy(dst, src, bytes);
+    }
+    pc_fb_damage((uint32_t)r->x0, (uint32_t)r->y0, (uint32_t)(r->x1 - r->x0), (uint32_t)(r->y1 - r->y0));
+}
+
+static bool surface_shown(struct surface *surface)
+{
+    if (!surface->mapped)
+        return false;
+    if (surface->role == ROLE_CURSOR)
+        return server.cursor == surface;
+    while (surface->role == ROLE_SUBSURFACE && surface->parent)
+        surface = surface->parent;
+    if (!surface->xdg)
+        return false;
+    struct xdg_surface *xdg = surface->xdg;
+    while (xdg && xdg->popup)
+        xdg = xdg->popup->parent;
+    return xdg && xdg->toplevel && shell_visible(xdg->toplevel);
+}
+
+static int render(void *data)
+{
+    (void)data;
+    scheduled = false;
+    last_frame = now_ms();
+    int composed = damage_count;
+    for (int i = 0; i < composed; i++)
+        compose(&damage[i]);
+    if (cursor_moved) {
+        struct rect old = cursor_box;
+        cursor_box = cursor_rect();
+        cursor_moved = false;
+        damage_add(old);
+        damage_add(cursor_box);
+    }
+    for (int i = 0; i < damage_count; i++)
+        present(&damage[i]);
+    damage_count = 0;
+    struct surface *surface;
+    wl_list_for_each(surface, &server.surfaces, link)
+        if (!wl_list_empty(&surface->frames) && surface_shown(surface))
+            surface_frames_done(surface, last_frame);
+    return 0;
+}
+
+static void output_release(struct wl_client *client, struct wl_resource *resource)
+{
+    (void)client;
+    wl_resource_destroy(resource);
+}
+
+static const struct wl_output_interface output_impl = {.release = output_release};
+
+static void bind_output(struct wl_client *client, void *data, uint32_t version, uint32_t id)
+{
+    (void)data;
+    struct wl_resource *resource = wl_resource_create(client, &wl_output_interface, (int)version, id);
+    if (!resource) {
+        wl_client_post_no_memory(client);
+        return;
+    }
+    wl_resource_set_implementation(resource, &output_impl, NULL, NULL);
+    wl_output_send_geometry(resource, 0, 0, 0, 0, WL_OUTPUT_SUBPIXEL_UNKNOWN, "PureC", "Framebuffer",
+                            WL_OUTPUT_TRANSFORM_NORMAL);
+    wl_output_send_mode(resource, WL_OUTPUT_MODE_CURRENT | WL_OUTPUT_MODE_PREFERRED, server.width, server.height,
+                        60000);
+    if (version >= WL_OUTPUT_SCALE_SINCE_VERSION)
+        wl_output_send_scale(resource, 1);
+    if (version >= WL_OUTPUT_NAME_SINCE_VERSION)
+        wl_output_send_name(resource, "FB-1");
+    if (version >= WL_OUTPUT_DONE_SINCE_VERSION)
+        wl_output_send_done(resource);
+}
+
+bool output_init(void)
+{
+    int32_t rc = pc_display_claim();
+    if (rc < 0) {
+        syslog(LOG_ERR, "cannot claim the display (%d)", (int)rc);
+        return false;
+    }
+    rc = pc_fb_map(&fb);
+    if (rc < 0 || fb.bpp != 32 || !fb.width || !fb.height) {
+        syslog(LOG_ERR, "cannot map the framebuffer (%d)", (int)rc);
+        return false;
+    }
+    server.width = (int)fb.width;
+    server.height = (int)fb.height;
+    back = malloc((size_t)fb.width * fb.height * 4);
+    line = malloc((size_t)fb.width * 4);
+    timer = wl_event_loop_add_timer(server.loop, render, NULL);
+    if (!back || !line || !timer)
+        return false;
+    wl_global_create(server.display, &wl_output_interface, 4, NULL, bind_output);
+    output_damage_all();
+    return true;
+}
+
+void output_finish(void)
+{
+    if (timer)
+        wl_event_source_remove(timer);
+    timer = NULL;
+    free(back);
+    free(line);
+    pc_display_release();
+}

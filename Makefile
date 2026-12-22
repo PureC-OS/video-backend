@@ -15,7 +15,21 @@ CFLAGS := $(CPPFLAGS) -I$(LIBC_DIR)/include/hosted -I$(CURDIR)/include $(USER_CF
 PROGRAMS := $(OUT)/videod
 LIBVB := $(OUT)/libvb.a
 
-.PHONY: all clean package
+WAYLAND_STAGE := $(BIN_DIR)/wayland-stage/usr
+COMPOSITOR := $(OUT)/videod-next
+PROTOCOLS := xdg-shell xdg-decoration-unstable-v1
+GEN := $(OBJ)/protocol
+SERVER_HEADERS := $(PROTOCOLS:%=$(GEN)/%-server-protocol.h)
+CLIENT_HEADERS := $(PROTOCOLS:%=$(GEN)/%-client-protocol.h)
+PROTOCOL_OBJECTS := $(PROTOCOLS:%=$(GEN)/%-protocol.o)
+COMPOSITOR_OBJECTS := $(addprefix $(OBJ)/compositor/,main.o output.o seat.o shell.o surface.o)
+CFLAGS += -I$(WAYLAND_STAGE)/include -I$(GEN) -DVIDEOD_VERSION='"2.0.0-dev"'
+WAYLAND_SERVER := $(WAYLAND_STAGE)/lib/libwayland-server.a $(WAYLAND_STAGE)/lib/libffi.a
+WAYLAND_CLIENT := $(WAYLAND_STAGE)/lib/libwayland-client.a $(WAYLAND_STAGE)/lib/libffi.a
+LIBGCC := $(shell $(CC) -print-libgcc-file-name)
+LIBM := $(LIB_DIR)/libm.a
+
+.PHONY: all clean package compositor
 SOMAJOR := $(firstword $(subst ., ,$(VERSION)))
 LIBVB_SO_REAL := $(OUT)/libvb.so.$(VERSION)
 LIBVB_SO_NAME := $(OUT)/libvb.so.$(SOMAJOR)
@@ -51,6 +65,35 @@ $(LIB_DIR)/libpurec.so:
 
 $(OUT)/videod: $(OBJ)/server/videod.o $(CRT0) $(LIBPUREC) $(LINKER_SCRIPT)
 	$(LD) -T $(LINKER_SCRIPT) -o $@ $(CRT0) $(OBJ)/server/videod.o $(LIBPUREC)
+
+compositor: $(COMPOSITOR) $(OUT)/wl-demo
+
+$(GEN)/%-server-protocol.h: protocol/%.xml
+	@mkdir -p $(@D)
+	wayland-scanner server-header $< $@
+
+$(GEN)/%-client-protocol.h: protocol/%.xml
+	@mkdir -p $(@D)
+	wayland-scanner client-header $< $@
+
+$(GEN)/%-protocol.c: protocol/%.xml
+	@mkdir -p $(@D)
+	wayland-scanner private-code $< $@
+
+$(GEN)/%-protocol.o: $(GEN)/%-protocol.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(COMPOSITOR_OBJECTS): $(SERVER_HEADERS)
+$(OBJ)/compositor/seat.o: compositor/keymap.xkb
+$(OBJ)/demo/wl-demo.o: $(CLIENT_HEADERS)
+
+$(COMPOSITOR): $(COMPOSITOR_OBJECTS) $(PROTOCOL_OBJECTS) $(WAYLAND_SERVER) $(CRT0) $(LIBPUREC) $(LINKER_SCRIPT)
+	$(LD) -T $(LINKER_SCRIPT) -o $@ $(CRT0) $(COMPOSITOR_OBJECTS) $(PROTOCOL_OBJECTS) \
+		--start-group $(WAYLAND_SERVER) $(LIBPUREC) $(LIBM) $(LIBGCC) --end-group
+
+$(OUT)/wl-demo: $(OBJ)/demo/wl-demo.o $(PROTOCOL_OBJECTS) $(WAYLAND_CLIENT) $(CRT0) $(LIBPUREC) $(LINKER_SCRIPT)
+	$(LD) -T $(LINKER_SCRIPT) -o $@ $(CRT0) $(OBJ)/demo/wl-demo.o $(PROTOCOL_OBJECTS) \
+		--start-group $(WAYLAND_CLIENT) $(LIBPUREC) $(LIBM) $(LIBGCC) --end-group
 
 $(CRT0) $(LIBPUREC):
 	$(MAKE) -C $(LIBC_DIR)
