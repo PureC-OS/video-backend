@@ -1400,14 +1400,14 @@ void vb_window_set_state(struct vb_window *w, int state)
 
 void vb_window_start_resize(struct vb_window *w, uint32_t edges)
 {
-    if (!w || !w->toplevel)
+    bool across = (edges & VB_EDGE_LEFT) && (edges & VB_EDGE_RIGHT);
+    bool along = (edges & VB_EDGE_TOP) && (edges & VB_EDGE_BOTTOM);
+    if (!w || !w->toplevel || !(edges & 15u) || across || along)
         return;
     uint32_t edge = (edges & VB_EDGE_TOP ? XDG_TOPLEVEL_RESIZE_EDGE_TOP : 0) |
                     (edges & VB_EDGE_BOTTOM ? XDG_TOPLEVEL_RESIZE_EDGE_BOTTOM : 0) |
                     (edges & VB_EDGE_LEFT ? XDG_TOPLEVEL_RESIZE_EDGE_LEFT : 0) |
                     (edges & VB_EDGE_RIGHT ? XDG_TOPLEVEL_RESIZE_EDGE_RIGHT : 0);
-    if (!xdg_toplevel_resize_edge_is_valid(edge, 1))
-        return;
     xdg_toplevel_resize(w->toplevel, seat, press_serial, edge);
     flush();
 }
