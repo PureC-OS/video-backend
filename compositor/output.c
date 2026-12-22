@@ -2,14 +2,41 @@
 #include "font.h"
 #include "server.h"
 #include "xdg-shell-server-protocol.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
 #include "libc/include/purec.h"
 
+#ifdef VIDEOD_STATS
+#include <time.h>
+static uint64_t stat_us[4], stat_max[4], stat_n[4];
+static uint64_t now_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+}
+static uint64_t stat_add(int i, uint64_t since)
+{
+    uint64_t now = now_us(), took = now - since;
+    stat_us[i] += took;
+    stat_n[i]++;
+    if (took > stat_max[i])
+        stat_max[i] = took;
+    return now;
+}
+#define STAT_BEGIN uint64_t stat_t = now_us()
+#define STAT(i) stat_t = stat_add(i, stat_t)
+#else
+#define STAT_BEGIN
+#define STAT(i)
+#endif
+
 #define DAMAGE_RECTS 24
 #define FRAME_MS 16
 #define CURSOR_JOIN 64
+#define CURSOR_MS 8
 #define COLOR_BACKGROUND 0x11111Bu
 #define COLOR_TITLE 0x181825u
 #define COLOR_TITLE_ACTIVE 0x1E1E2Eu
@@ -39,7 +66,7 @@ static struct rect cursor_box;
 static bool cursor_moved = true;
 static struct wl_event_source *timer, *cursor_idle;
 static bool scheduled;
-static uint32_t last_frame;
+static uint32_t last_frame, last_cursor, timer_due;
 
 static struct rect clip_rect(struct rect r, const struct rect *to)
 {
@@ -96,13 +123,22 @@ void output_damage_all(void)
     output_damage(0, 0, server.width, server.height);
 }
 
-void output_schedule(void)
+static void output_schedule_in(int delay)
 {
-    if (scheduled || !timer)
+    if (!timer)
+        return;
+    uint32_t due = now_ms() + (uint32_t)delay;
+    if (scheduled && (int32_t)(timer_due - due) <= 0)
         return;
     scheduled = true;
+    timer_due = due;
+    wl_event_source_timer_update(timer, delay);
+}
+
+void output_schedule(void)
+{
     uint32_t since = now_ms() - last_frame;
-    wl_event_source_timer_update(timer, since >= FRAME_MS ? 1 : (int)(FRAME_MS - since));
+    output_schedule_in(since >= FRAME_MS ? 1 : (int)(FRAME_MS - since));
 }
 
 static uint32_t *back_row(int y)
@@ -347,19 +383,31 @@ static void copy_out(const struct rect *r)
     }
 }
 
+static void push(const struct rect *r)
+{
+    pc_fb_damage((uint32_t)r->x0, (uint32_t)r->y0, (uint32_t)(r->x1 - r->x0), (uint32_t)(r->y1 - r->y0));
+}
+
 static void present(const struct rect *rects, int count)
 {
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < count; i++)
             if (touches_cursor(&rects[i]) == (pass == 0))
                 copy_out(&rects[i]);
-    for (int pass = 0; pass < 2; pass++)
-        for (int i = 0; i < count; i++) {
-            const struct rect *r = &rects[i];
-            if (touches_cursor(r) == (pass == 0))
-                pc_fb_damage((uint32_t)r->x0, (uint32_t)r->y0, (uint32_t)(r->x1 - r->x0),
-                             (uint32_t)(r->y1 - r->y0));
-        }
+}
+
+static void push_all(const struct rect *rects, int count, const struct rect *moved, int moved_count)
+{
+    struct rect cursor = {0, 0, 0, 0};
+    if (moved_count) {
+        cursor = moved_count == 2 ? join_rect(&moved[0], &moved[1]) : moved[0];
+        push(&cursor);
+    }
+    for (int i = 0; i < count; i++) {
+        struct rect inside = clip_rect(rects[i], &cursor);
+        if (memcmp(&inside, &rects[i], sizeof(inside)) != 0)
+            push(&rects[i]);
+    }
 }
 
 static int cursor_update(struct rect out[2])
@@ -388,8 +436,15 @@ static void cursor_present(void *data)
 {
     (void)data;
     cursor_idle = NULL;
+    if (now_ms() - last_cursor < CURSOR_MS) {
+        output_schedule_in(CURSOR_MS);
+        return;
+    }
     struct rect rects[2];
-    present(rects, cursor_update(rects));
+    int count = cursor_update(rects);
+    last_cursor = now_ms();
+    present(rects, count);
+    push_all(rects, 0, rects, count);
 }
 
 void output_pointer_moved(void)
@@ -420,14 +475,21 @@ static int render(void *data)
     (void)data;
     scheduled = false;
     last_frame = now_ms();
+    STAT_BEGIN;
     int composed = damage_count;
     for (int i = 0; i < composed; i++)
         compose(&damage[i]);
+    STAT(0);
     struct rect moved[2];
     int count = cursor_update(moved);
     for (int i = 0; i < count; i++)
         damage_add(moved[i]);
+    if (count)
+        last_cursor = last_frame;
     present(damage, damage_count);
+    STAT(1);
+    push_all(damage, damage_count, moved, count);
+    STAT(2);
     damage_count = 0;
     struct surface *surface;
     wl_list_for_each(surface, &server.surfaces, link)
@@ -501,4 +563,11 @@ void output_finish(void)
     back = NULL;
     free(line);
     pc_display_release();
+#ifdef VIDEOD_STATS
+    static const char *const names[] = {"compose", "copy", "push", "-"};
+    for (int i = 0; i < 3; i++)
+        printf("stat %s n=%llu avg=%lluus max=%lluus\n", names[i], (unsigned long long)stat_n[i],
+               (unsigned long long)(stat_n[i] ? stat_us[i] / stat_n[i] : 0), (unsigned long long)stat_max[i]);
+    fflush(stdout);
+#endif
 }
