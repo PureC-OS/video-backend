@@ -184,6 +184,16 @@ void output_damage_all(void);
 void output_schedule(void);
 void output_pointer_moved(void);
 bool output_set_mode(int width, int height, int scale);
+void output_fill(struct rect rect, const struct rect *clip, uint32_t color);
+void output_text(const char *text, int x, int y, int limit, uint32_t color, const struct rect *clip);
+int output_text_width(const char *text);
+int output_text_height(void);
+void output_pixels(const uint32_t *pixels, int width, int height, struct rect to, const struct rect *clip);
+uint32_t *output_snapshot(const struct toplevel *toplevel, struct rect *rect);
+
+void reaper_init(void);
+void reaper_finish(void);
+void reaper_draw(const struct rect *clip);
 
 void surfaces_init(void);
 struct surface *surface_from(struct wl_resource *resource);

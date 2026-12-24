@@ -22,7 +22,7 @@ GEN := $(OBJ)/protocol
 SERVER_HEADERS := $(PROTOCOLS:%=$(GEN)/%-server-protocol.h)
 CLIENT_HEADERS := $(PROTOCOLS:%=$(GEN)/%-client-protocol.h)
 PROTOCOL_OBJECTS := $(PROTOCOLS:%=$(GEN)/%-protocol.o)
-COMPOSITOR_OBJECTS := $(addprefix $(OBJ)/compositor/,data.o desktop.o main.o output.o seat.o shell.o surface.o)
+COMPOSITOR_OBJECTS := $(addprefix $(OBJ)/compositor/,data.o desktop.o main.o output.o reaper.o seat.o shell.o surface.o)
 CFLAGS += -I$(WAYLAND_STAGE)/include -I$(GEN) -DVIDEOD_VERSION='"$(VERSION)"' $(EXTRA_CFLAGS)
 WAYLAND_SERVER := $(WAYLAND_STAGE)/lib/libwayland-server.a $(WAYLAND_STAGE)/lib/libffi.a
 WAYLAND_CLIENT := $(WAYLAND_STAGE)/lib/libwayland-client.a $(WAYLAND_STAGE)/lib/libffi.a

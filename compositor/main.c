@@ -45,6 +45,7 @@ static int start(void)
     shell_init();
     desktop_init();
     data_init();
+    reaper_init();
     if (!output_init() || !seat_init())
         return 1;
     desktop_start();
@@ -82,6 +83,7 @@ int main(int argc, char **argv)
     if (result)
         fprintf(stderr, "videod: cannot start, see the system log\n");
     wl_display_destroy_clients(server.display);
+    reaper_finish();
     seat_finish();
     output_finish();
     for (int i = 0; i < 2; i++)

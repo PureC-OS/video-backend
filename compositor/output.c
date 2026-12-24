@@ -333,6 +333,73 @@ static void draw_toplevels(bool top, const struct rect *clip)
     }
 }
 
+void output_fill(struct rect rect, const struct rect *clip, uint32_t color)
+{
+    fill(rect, clip, color);
+}
+
+void output_text(const char *text, int x, int y, int limit, uint32_t color, const struct rect *clip)
+{
+    draw_text(text, x, y, limit, color, clip);
+}
+
+int output_text_width(const char *text)
+{
+    int width = 0;
+    while (*text) {
+        const struct glyph *g = find_glyph(next_code(&text));
+        width += g ? (int)g->width : 0;
+    }
+    return width;
+}
+
+int output_text_height(void)
+{
+    return FONT_HEIGHT;
+}
+
+void output_pixels(const uint32_t *pixels, int width, int height, struct rect to, const struct rect *clip)
+{
+    struct rect r = clip_rect(to, clip);
+    if (rect_empty(&r))
+        return;
+    int to_w = to.x1 - to.x0, to_h = to.y1 - to.y0;
+    for (int y = r.y0; y < r.y1; y++) {
+        const uint32_t *src = pixels + (size_t)((int64_t)(y - to.y0) * height / to_h) * (size_t)width;
+        uint32_t *dst = back_row(y);
+        if (to_w == width) {
+            memcpy(dst + r.x0, src + (r.x0 - to.x0), (size_t)(r.x1 - r.x0) * 4);
+            continue;
+        }
+        for (int x = r.x0; x < r.x1; x++)
+            dst[x] = src[(int64_t)(x - to.x0) * width / to_w];
+    }
+}
+
+/* Последний кадр окна вместе с рамкой. Рисуем прямо в back, отдельный экран
+ * тут жирно: память только что кончилась. Потом это место перерисуется.
+ */
+uint32_t *output_snapshot(const struct toplevel *t, struct rect *rect)
+{
+    struct rect screen = {0, 0, server.width, server.height};
+    struct rect r = clip_rect(shell_frame_rect(t), &screen);
+    int x, y;
+    if (rect_empty(&r) || !shell_visible(t) || !surface_position(t->xdg->surface, &x, &y))
+        return NULL;
+    size_t width = (size_t)(r.x1 - r.x0);
+    uint32_t *pixels = malloc(width * (size_t)(r.y1 - r.y0) * 4);
+    if (!pixels)
+        return NULL;
+    fill(r, &r, COLOR_BACKGROUND);
+    draw_frame(t, &r);
+    draw_surface(t->xdg->surface, x, y, &r);
+    for (int row = r.y0; row < r.y1; row++)
+        memcpy(pixels + (size_t)(row - r.y0) * width, back_row(row) + r.x0, width * 4);
+    output_damage(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
+    *rect = r;
+    return pixels;
+}
+
 static void compose(const struct rect *clip)
 {
     fill(*clip, clip, COLOR_BACKGROUND);
@@ -341,6 +408,7 @@ static void compose(const struct rect *clip)
     draw_layers(PUREC_SHELL_V1_ROLE_PANEL, clip);
     draw_toplevels(true, clip);
     draw_layers(PUREC_SHELL_V1_ROLE_POPUP, clip);
+    reaper_draw(clip);
 }
 
 static bool cursor_custom(void)
