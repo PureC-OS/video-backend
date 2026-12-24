@@ -17,10 +17,13 @@
 #define OOM_KILLS_PATH "/proc/oom_kills"
 #endif
 #define POLL_MS 300
-#define TICK_MS 33
-#define SIP_MS 900
-#define ORDER_MS 1700
-#define SHOT_MS 900
+#define TICK_MS 16
+#define SCREEN_MS 4500 /* столько идёт путь длиной в высоту экрана */
+#define STEP_MS 190
+#define LAG_MS 50
+#define SIP_MS 1300
+#define ORDER_MS 2200
+#define SHOT_MS 1200
 #define CRUSH_MS 260
 #define JOBS_MAX 4
 #define PARENTS_MAX 8
@@ -50,6 +53,8 @@ static bool primed;
 
 static struct job *job;
 static enum phase phase;
+/* Свои часы: если система встала колом, он тоже стоит, а не прыгает вперёд */
+static uint32_t clock_ms, clock_seen;
 static uint32_t phase_start, walk_ms;
 static int from_x, from_y, stand_x, stand_y, at_x, at_y, pixel;
 static struct rect shown;
@@ -205,7 +210,7 @@ static void damage_rect(struct rect r)
 static void phase_set(enum phase next)
 {
     phase = next;
-    phase_start = now_ms();
+    phase_start = clock_ms;
 }
 
 static void job_begin(void)
@@ -224,7 +229,7 @@ static void job_begin(void)
     stand_y = clamp_int(job->target.y1 - size, 0, max_int(0, server.height - size));
     int dx = stand_x - from_x, dy = stand_y - from_y;
     int far = max_int(abs(dx), abs(dy));
-    walk_ms = (uint32_t)clamp_int(far * 1500 / max_int(1, server.height), 900, 3200);
+    walk_ms = (uint32_t)clamp_int(far * SCREEN_MS / max_int(1, server.height), 2200, 7500);
     at_x = from_x;
     at_y = from_y;
     shown = (struct rect){0, 0, 0, 0};
@@ -240,15 +245,23 @@ static void job_end(void)
     job = NULL;
 }
 
+/* Трогается и тормозит мягко, посередине идёт почти ровно. Всё в 1/1024 */
+static int walked(uint32_t passed)
+{
+    int64_t t = passed < walk_ms ? (int64_t)passed * 1024 / walk_ms : 1024;
+    int64_t smooth = t * t * (3 * 1024 - 2 * t) / (1024 * 1024);
+    return (int)((t + smooth) / 2);
+}
+
 static void job_step(void)
 {
-    uint32_t passed = now_ms() - phase_start;
+    uint32_t passed = clock_ms - phase_start;
     if (phase == PHASE_COME || phase == PHASE_LEAVE) {
-        uint32_t t = passed < walk_ms ? passed : walk_ms;
+        int part = walked(passed);
         if (phase == PHASE_LEAVE)
-            t = walk_ms - t;
-        at_x = from_x + (int)((int64_t)(stand_x - from_x) * t / walk_ms);
-        at_y = from_y + (int)((int64_t)(stand_y - from_y) * t / walk_ms);
+            part = 1024 - part;
+        at_x = from_x + (stand_x - from_x) * part / 1024;
+        at_y = from_y + (stand_y - from_y) * part / 1024;
         if (passed >= walk_ms) {
             if (phase == PHASE_LEAVE) {
                 job_end();
@@ -282,6 +295,9 @@ static int tick(void *data)
         if (!events_read())
             return 0; /* ядро старое, приходить не за кем */
     }
+    uint32_t now = now_ms();
+    clock_ms += (uint32_t)min_int((int)(now - clock_seen), LAG_MS);
+    clock_seen = now;
     if (!job && !wl_list_empty(&jobs))
         job_begin();
     if (job)
@@ -292,13 +308,13 @@ static int tick(void *data)
 
 static int current_frame(void)
 {
-    uint32_t passed = now_ms() - phase_start;
+    uint32_t passed = clock_ms - phase_start;
     if (phase == PHASE_SIP)
         return ZAEBYSH_SIP + (int)(passed / 300 % 2);
     if (phase == PHASE_ORDER)
         return ZAEBYSH_ORDER + (int)(passed / 140 % 2);
     bool right = (stand_x > from_x) == (phase == PHASE_COME);
-    return (right ? ZAEBYSH_RIGHT : ZAEBYSH_LEFT) + (int)(passed / 130 % 4);
+    return (right ? ZAEBYSH_RIGHT : ZAEBYSH_LEFT) + (int)(passed / STEP_MS % 4);
 }
 
 static void draw_sprite(const struct rect *clip)
@@ -336,7 +352,7 @@ static void draw_ghost(const struct job *j, const struct rect *clip)
 {
     struct rect r = j->ghost_rect;
     int width = r.x1 - r.x0, height = r.y1 - r.y0;
-    uint32_t passed = now_ms() - phase_start;
+    uint32_t passed = clock_ms - phase_start;
     if (j == job && phase == PHASE_ORDER && passed > SHOT_MS) {
         /* Схлопывается в полоску, как старый телевизор */
         int left = CRUSH_MS - (int)(passed - SHOT_MS);
