@@ -318,12 +318,45 @@ static void draw_layers(uint32_t role, const struct rect *clip)
             draw_surface(layer->surface, layer->x, layer->y, clip);
 }
 
-static void draw_toplevels(bool top, const struct rect *clip)
+static bool surface_covers(const struct surface *surface, int x, int y, const struct rect *clip)
+{
+    return surface->mapped && surface->opaque && x <= clip->x0 && y <= clip->y0 && x + surface->width >= clip->x1 &&
+           y + surface->height >= clip->y1;
+}
+
+/* Верхнее окно слоя, которое закрывает clip целиком: всё под ним рисовать незачем. */
+static struct toplevel *covering_toplevel(bool top, const struct rect *clip)
+{
+    struct toplevel *t;
+    wl_list_for_each_reverse(t, &server.toplevels, link)
+    {
+        int x, y;
+        if (shell_visible(t) && (t->fullscreen && server.active == t) == top &&
+            surface_position(t->xdg->surface, &x, &y) && surface_covers(t->xdg->surface, x, y, clip))
+            return t;
+    }
+    return NULL;
+}
+
+static bool background_covers(const struct rect *clip)
+{
+    struct layer *layer;
+    wl_list_for_each(layer, &server.layers, link)
+        if (layer->role == PUREC_SHELL_V1_ROLE_BACKGROUND && layer->surface &&
+            surface_covers(layer->surface, layer->x, layer->y, clip))
+            return true;
+    return false;
+}
+
+static void draw_toplevels(bool top, const struct toplevel *from, const struct rect *clip)
 {
     struct toplevel *t;
     wl_list_for_each(t, &server.toplevels, link)
     {
         int x, y;
+        if (from && t != from)
+            continue;
+        from = NULL;
         if (!shell_visible(t) || (t->fullscreen && server.active == t) != top)
             continue;
         draw_frame(t, clip);
@@ -402,11 +435,18 @@ uint32_t *output_snapshot(const struct toplevel *t, struct rect *rect)
 
 static void compose(const struct rect *clip)
 {
-    fill(*clip, clip, COLOR_BACKGROUND);
-    draw_layers(PUREC_SHELL_V1_ROLE_BACKGROUND, clip);
-    draw_toplevels(false, clip);
-    draw_layers(PUREC_SHELL_V1_ROLE_PANEL, clip);
-    draw_toplevels(true, clip);
+    const struct toplevel *full = covering_toplevel(true, clip);
+    if (!full) {
+        const struct toplevel *window = covering_toplevel(false, clip);
+        if (!window) {
+            if (!background_covers(clip))
+                fill(*clip, clip, COLOR_BACKGROUND);
+            draw_layers(PUREC_SHELL_V1_ROLE_BACKGROUND, clip);
+        }
+        draw_toplevels(false, window, clip);
+        draw_layers(PUREC_SHELL_V1_ROLE_PANEL, clip);
+    }
+    draw_toplevels(true, full, clip);
     draw_layers(PUREC_SHELL_V1_ROLE_POPUP, clip);
     reaper_draw(clip);
 }
