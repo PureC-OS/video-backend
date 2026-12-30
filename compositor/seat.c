@@ -7,7 +7,7 @@
 #include <sys/mman.h>
 #include <syslog.h>
 #include <unistd.h>
-#include "libc/include/purec.h"
+#include "purec.h"
 
 #define KEY_ESC 1
 #define KEY_BACKSPACE 14

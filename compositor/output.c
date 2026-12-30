@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <syslog.h>
-#include "libc/include/purec.h"
+#include "purec.h"
 
 #ifdef VIDEOD_STATS
 #include <time.h>

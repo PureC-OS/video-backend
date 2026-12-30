@@ -13,7 +13,7 @@
 #include <syslog.h>
 #include <time.h>
 #include <unistd.h>
-#include "libc/include/purec.h"
+#include "purec.h"
 #include "vb_proto.h"
 
 #define MAX_CLIENTS 32
