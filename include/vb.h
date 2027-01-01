@@ -112,3 +112,4 @@ void vb_window_set_user(struct vb_window *window, void *user);
 int vb_next_event(struct vb_event *event, int timeout_ms);
 int vb_next_event_ex(struct vb_event_ex *event, int timeout_ms);
 char vb_key_char(const struct vb_event *event);
+bool vb_caps_lock(void);

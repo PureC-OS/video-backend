@@ -80,6 +80,7 @@ static uint32_t buttons, buttons_changed;
 static bool pointer_moved;
 static uint32_t press_serial, input_serial, drag_serial;
 static uint8_t mods;
+static bool caps_lock;
 static struct offer incoming, selection, dragged;
 static struct payload clip, drag_data;
 static int drag_x, drag_y;
@@ -362,6 +363,9 @@ static void keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, uin
     }
 }
 
+/* Бит Lock в наборе модификаторов xkb, videod шлёт его в locked. */
+#define XKB_LOCK_CAPS 2u
+
 static uint8_t side(uint8_t current, bool held, uint8_t both)
 {
     if (!held)
@@ -376,8 +380,8 @@ static void keyboard_modifiers(void *data, struct wl_keyboard *k, uint32_t seria
     (void)k;
     (void)serial;
     (void)latched;
-    (void)locked;
     (void)group;
+    caps_lock = locked & XKB_LOCK_CAPS;
     mods = side(mods, depressed & 1, VB_MOD_SHIFT) | side(mods, depressed & 4, VB_MOD_CTRL) | side(mods, depressed & 8, VB_MOD_ALT) |
            side(mods, depressed & 64, VB_MOD_GUI);
 }
@@ -1500,6 +1504,11 @@ int vb_next_event(struct vb_event *event, int timeout_ms)
     return r;
 }
 
+bool vb_caps_lock(void)
+{
+    return caps_lock;
+}
+
 char vb_key_char(const struct vb_event *e)
 {
     static const char lower[] = "abcdefghijklmnopqrstuvwxyz1234567890\n\x1b\b\t -=[]\\#;'`,./";
@@ -1510,5 +1519,8 @@ char vb_key_char(const struct vb_event *e)
     if (k < 0x04 || k > 0x38)
         return 0;
     bool shift = e->mods & VB_MOD_SHIFT;
+    /* Caps Lock переворачивает Shift, но только у букв. */
+    if (caps_lock && k <= 0x1D)
+        shift = !shift;
     return (shift ? upper : lower)[k - 0x04];
 }
